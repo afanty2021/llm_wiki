@@ -1,33 +1,31 @@
-# 师训数据底层访问地图（2026-09-13 实测）
+# 师训数据底层访问地图（2026-09-13 初版；2026-11-29 按代码现状重写）
 
-## 已验证事实
+> 只记**事实**（端点、身份规则、依赖）。管理员令牌的位置与取值不写在这里——按仓内硬约束 7 的落点配置，本页只出现变量名。
 
-### 身份锁（MCP 层）
-- 教师维度工具（teacher_tutor_progress / profile_get / plan_list 等）校验 `wecom_userid` 与会话身份一致；admin 会话（HuangZhengBo）传他人 id 报错：
-  `McpError -32602: wecom_userid "X" does not match session identity "HuangZhengBo": refusing call (session identity is locked; no override, no retry)`
-- 无绕过；跨教师数据唯一出口是 `training_overview`（聚合：计划数/条目(看/完)/近7d/最近活跃/最近提问时间戳）。**不含事件 payload**。
+## 取数据的次序（先用工具面，直查库是例外）
+1. **聚合**：`training_overview`——计划数 / 条目（看、完）/ 近 7 天 / 最近活跃 / 最近提问时间戳，不含事件 payload。
+2. **单教师明细**：系统回合（cron / CLI / 管理员会话）调 `teacher_tutor_progress` 带 `wecom_userid`，拿到的是 `GET /api/v1/training/progress` 的原样返回：全部计划 + `recent_events`（最近 20 条，最新在前，**含 payload**）。`teacher_tutor_plan_list` / `teacher_tutor_profile_get` 同理。
+3. **更早或全量事件才直查库**：容器 `src-server-postgres-1`（127.0.0.1:5433），表 `learning_events`，只读事务。终端命令会被 `tools/ltutor/admin-tool-guard.py` 拦截并返回一段中文说明（不是执行结果）——确需排障时按拦截提示声明后重试（显式运维动作，落 BYPASS 审计）。
 
-### admin-tool-guard（terminal 层）
-- 直查师训管理数据（API/DB）被 pre_tool_call 守卫拦截，提示需 ADMIN_BYPASS 声明。
-- **可用语法：`ADMIN_BYPASS=1 <command>`**（env 前缀，实测放行）。`ADMIN_BYPASS: <command>` 会被 bash 当命令名解析报 "command not found"——不可用。
-- 被拦截的请求会返回一段中文说明文本而非执行结果，注意分辨。
+## 身份规则（MCP 层，`mcp-server/src/identity.ts`）
+- **WeCom 会话锁本人身份**：教师侧会话传他人 `wecom_userid` 必拒（`session identity is locked; no override, no retry`）。拒绝语义未变时勿重试。
+- **非 WeCom 会话一律系统模式**：args 里的 `wecom_userid` 必填且按参数采信（`identity_source="system"`）——**传错 id 就查错人**，目标 id 只取 `teacher_tutor_roster_search` 的返回值，绝不猜。
+- **例外**：`teacher_tutor_plan_create` 在 admin / owner 会话带 `wecom_userid` 可为他人建计划（`identity_source="supervisor"`）。
 
-### API 端点（src-server，Rust）
-- 路由定义：`/Users/berton/Github/kb-obsidian/llm_wiki/src-server/src/routes/training.rs`（训练路由全表在此，grep route 即得）。
-- 管理总览：`GET /api/v1/training/overview`，header `x-training-admin-token`。**没有** `/training/admin/overview` 这个路径——打错路径时 8080 端口**回落到前端 SPA 返回 HTML**（HTTP 200！），不是 404，容易被误判为成功。
-- 教师端点（require_auth，token 即本人）：`POST /events`（仅 event_type="ask"）、`GET /progress`（plans + 最近 20 事件含 payload）、plans/items CRUD。
-- MCP 客户端实现：`mcp-server/src/api-client.ts`（含所有端点注释）、`mcp-server/src/admin.ts`（training_overview 工具）、`mcp-server/src/training.js`。
-- 环境配置在 `~/.hermes/config.yaml`：`LLM_WIKI_API_BASE_URL=http://127.0.0.1:8080`、`TRAINING__ADMIN_TOKEN`、`TRAINING__PROJECT_ID=614`。注意 api-client.ts 的 DEFAULT_API_BASE_URL 是 19828，实际以 config.yaml 为准。
+## API 端点（src-server，Rust）
+- 路由全表：`src-server/src/routes/training.rs`（根 workspace 的 `crates/` 下没有 src-server 代码）。
+- 管理总览：`GET /api/v1/training/overview`，header `x-training-admin-token`。令牌缺失或错误 → **401 + JSON 错误体**（`AUTH_INVALID`），不是 400 空 body。
+- **打错路径的坑**：不存在的 GET 路径会回落到前端 SPA，返回 **HTTP 200 + HTML**（2026-11-29 实测 `GET /api/v1/training/admin/overview` 即如此），不是 404——判成功前先看 content-type。不存在的 POST 路径才是 405（`POST /api/v1/pages/embed` 实测）。
+- src-server **没有 `pages/embed` 路由**（桌面 api_server 专属）：`teacher_tutor_web_clip` 的编排里 `embedPage` 是 no-op，页写入时服务端已顺带维护向量。别对 src-server 调 embed。
+- 教师端点（`require_auth`，token 即本人）：`POST /events`（仅 event_type="ask"）、`GET /progress`、plans / items CRUD。
+- `POST /api/v1/training/bind` 对**已绑定**账号会轮换其全部活跃 refresh token（旧 token 全废）——任何每次都重新 bind 的客户端（如一次性脚本）都会把该账号的其他登录登出；MCP 凭证链会复用已取到的 token。
+- MCP 客户端实现：`mcp-server/src/api-client.ts`（各端点注释）、`mcp-server/src/admin.ts`（training_overview）、`mcp-server/src/training.ts`（`teacher_tutor_*` 工具面）。环境变量名：`LLM_WIKI_API_BASE_URL`、`TRAINING__ADMIN_TOKEN`、`TRAINING__PROJECT_ID`；api-client 的 `DEFAULT_API_BASE_URL` 端口是 19828，不是 8080，以运行环境为准。
 
-### 数据模型
+## 数据模型
 - ask 事件表：`learning_events (user_id, event_type, payload, created_at)`；payload 为任意 JSON（提问上下文），POST /events 缺省落 `{}`。
-- 事件类型 DB CHECK 允许 view/seen/complete/plan_created，但 API 只收 ask。
+- 事件类型 DB CHECK 允许 view / seen / complete / plan_created，但 API 只收 ask。
 
-### src-server 数据库依赖 Docker（2026-10-10 实测）
-- training_overview 报 `LLM Wiki API 500: Database error` 时，src-server 进程本身活着（launchd KeepAlive），根因是 **Docker Desktop 未运行**——Postgres(127.0.0.1:5433) 与 Redis(6380) 跑在 docker-compose 容器里（src-server-postgres-1 / src-server-redis-1，restart: unless-stopped）。
-- 恢复流程：`open -a Docker` → 轮询 `docker info` 等守护进程（实测 ~15s）→ 容器随 daemon 自启并数秒内 healthy → overview 即恢复，无需动 launchctl。
-- 判别技巧：`curl -m 15 -H "x-training-admin-token: <plist里的token>" http://127.0.0.1:8080/api/v1/training/overview`——token 用 `~/Library/LaunchAgents/wiki.src-server.plist` 里的值（config.yaml 的 TRAINING__ADMIN_TOKEN 与之不同源，用它打会 400 空 body，勿误判为服务故障）。
-
-### 未验证的下一步（勿当可靠流程引用）
-- 直查 DB 读 payload：需先找到 src-server 的数据库连接（repo 根有 docker-compose.prod.yml；SQL 语法 `($1)` bind + chrono 推测为 Postgres；实测日常库为 src-server/docker-compose.yml 的容器 `src-server-postgres-1`，localhost:5433）。尚未实测直查。
-- src-server 服务由 launchctl 管理（服务名 wiki.src-server，见 admin.ts 报错文案）。
+## src-server 数据库依赖 Docker（2026-10-10 实测）
+- `training_overview` 报 `LLM Wiki API 500: Database error` 时，src-server 进程本身通常活着（launchd KeepAlive），根因多是 **Docker Desktop 未运行**——Postgres(127.0.0.1:5433) 与 Redis(6380) 跑在 docker-compose 容器里（`src-server-postgres-1` / `src-server-redis-1`，restart: unless-stopped）。
+- 恢复：`open -a Docker` → 轮询 `docker info` 等守护进程（实测 ~15s）→ 容器随 daemon 自启并数秒内 healthy → overview 即恢复，无需动 launchctl。
+- 判别：不带令牌打 overview 应得 **401**（服务活着）；得 500 才去查 Docker。src-server 由 launchd 管理（服务名 `wiki.src-server`）。
