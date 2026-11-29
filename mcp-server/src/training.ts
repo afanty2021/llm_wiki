@@ -82,6 +82,7 @@ import {
   MAX_CLIP_TITLE_CHARS,
   fetchWithGuards,
   orchestrateClip,
+  orchestrateManualClip,
   sanitizeClipTitle,
   WebClipError,
   type ClipApiLike,
@@ -287,6 +288,10 @@ export interface SrcServerHandlerDeps {
   /** 网页剪藏编排（取回+提取+写链全管线；可注入 mock 供测试——生产缺省
    * orchestrateClip + 凭证链 token 持有 client，见 handler 内组装）。 */
   webClip?: (url: string, actor: string, token: string) => Promise<ClipOutcome>
+  /** 手工正文直入编排（web-clip.ts orchestrateManualClip；可注入 mock 供测试——生产缺省
+   * 同 webClip 的 io 组装但不取回）。2026-11-29 新增：验证码墙通道改为服务内复用凭证链
+   * 令牌，替代一次性脚本「每运行一次 bind 轮换管理员全部 refresh token」的代价。 */
+  webClipManual?: (url: string, title: string, body: string, actor: string, token: string) => Promise<ClipOutcome>
 }
 
 // wecom_userid 在 schema 可选声明、不进 required（2026-09-05 修订 08-24 加固）：
@@ -742,11 +747,17 @@ export function trainingToolDefinitions(): ToolDefinition[] {
       // force；剪藏是教师交互意图，无 cron 流量——不声明 wecom_userid，会话身份即
       // 收藏人 actor，系统回合硬传仍会被 handler 直读透传（index.ts asObject 口径））。
       name: "teacher_tutor_web_clip",
-      description: "把老师发来的网页文章链接（微信公众号等）收藏进师训知识库：提取正文生成可检索的原文页并抽取概念实体，结果异步整理（稍后完成，完成后即可检索）。一次只收一条链接；老师一次发多条链接、或要求批量抓取/整站/整专栏入库时必须拒绝，并向老师说明：个人研习用途逐篇收藏可以，批量抓取涉及版权风险不能做（ECE 等外部语料禁止整库摄取是既定红线）。只收公开可读的文章页；提取失败（需登录/已删除/付费墙）时如实告诉老师「这篇提不了正文，可以把正文复制发我」。",
+      description: "把老师发来的网页文章链接（微信公众号等）收藏进师训知识库：提取正文生成可检索的原文页并抽取概念实体，结果异步整理（稍后完成，完成后即可检索）。一次只收一条链接；老师一次发多条链接、或要求批量抓取/整站/整专栏入库时必须拒绝，并向老师说明：个人研习用途逐篇收藏可以，批量抓取涉及版权风险不能做（ECE 等外部语料禁止整库摄取是既定红线）。只收公开可读的文章页；提取失败（需登录/已删除/付费墙/验证码墙）时如实告诉老师「这篇提不了正文，可以把正文复制发我」——用户把正文粘贴发来后，把标题与正文全文连同 url 一并传入（title+body 同给＝手工直入模式，跳过取回直接入库存档）。",
       inputSchema: {
         type: "object",
         properties: {
           url: { type: "string", description: "文章页完整链接（http/https 开头），一次一条" },
+          title: { type: "string", description: "仅手工直入模式：文章标题（与 body 必须同时提供；都不提供则走正常取回）" },
+          body: {
+            type: "string",
+            description: "仅手工直入模式：用户粘贴的正文全文（纯文本或 markdown；与 title 必须同时提供；微信链接要求 ≥200 个可见字符）",
+            maxLength: 100000,
+          },
         },
         required: ["url"],
         additionalProperties: false,
@@ -865,6 +876,9 @@ function targetNotInRosterText(wecomUserid: string): string {
 }
 
 // ── 网页剪藏（Task 3+4，clip-to-teacher-kb）──
+
+/** 手工直入模式正文长度上限：真实文章正文 3.5k–10k 字符，10 万已远超上界——防误贴超长内容直灌库。 */
+const MANUAL_CLIP_BODY_MAX_CHARS = 100_000
 
 /**
  * WebClipError code → 老师可读文案（任务书 B.5 硬契约，T2 实际 code 全集：
@@ -1533,13 +1547,39 @@ export function createSrcServerHandlers(deps: SrcServerHandlerDeps): Map<string,
   handlers.set("teacher_tutor_web_clip", async (args, meta) => {
     const ident = await resolveIdentityForTool(deps, "teacher_tutor_web_clip", meta, args)
     const url = stringArg(args.url, "url").trim()
+    // 手工直入模式（2026-11-29）：title+body 同给 → 跳过取回直接入库（验证码墙通道，
+    // 跑在凭证链里替代一次性脚本）；只给其一 = 参数错，提示后返回。
+    const manualTitle = typeof args.title === "string" ? args.title.trim() : ""
+    const manualBody = typeof args.body === "string" ? args.body : ""
+    const manual = manualTitle !== "" || manualBody.trim() !== ""
+    if (manual && (manualTitle === "" || manualBody.trim() === "")) {
+      return withIdentitySource(
+        textResult("手工直入模式需要 title 与 body 同时提供——只有其一无法入库存档。请把文章标题和正文全文一起传入。"),
+        ident,
+      )
+    }
+    if (manualBody.length > MANUAL_CLIP_BODY_MAX_CHARS) {
+      return withIdentitySource(
+        textResult(`粘贴的正文超长（${manualBody.length} > ${MANUAL_CLIP_BODY_MAX_CHARS} 字符），请核对后重发。`),
+        ident,
+      )
+    }
     // 生产缺省 io（T2 疑虑收口：勿走 defaultWebClipIo 的 env 直读）——projectId 取
     // training 侧现行解析（TRAINING__PROJECT_ID 数值串），api 面用凭证链 token 持有
-    // client 组装，fetch/时钟用 web-clip 生产缺省；deps.webClip 为测试注入口（零网络）。
+    // client 组装，fetch/时钟用 web-clip 生产缺省；deps.webClip / deps.webClipManual 为
+    // 测试注入口（零网络）。
     // callWithAccess 包裹：access 中途过期（401）→ invalidate 重取后整轮重试——
-    // orchestrateClip 幂等（确定性路径 + upsert 409 链 + enqueue 哈希判重），安全。
+    // orchestrateClip / orchestrateManualClip 幂等（确定性路径 + upsert 409 链 + enqueue 哈希判重），安全。
     const runClip = deps.webClip ?? ((u: string, actor: string, token: string) =>
       orchestrateClip(u, actor, {
+        projectId: String(deps.getProjectId()),
+        fetchHtml: (target: string) => fetchWithGuards(target),
+        api: clipApiFace(token),
+        now: () => new Date().toISOString(),
+      }))
+    // 手工直入缺省：同 webClip 的 io 组装（fetchHtml 类型上必填、本路径不调用）。
+    const runManual = deps.webClipManual ?? ((u: string, t: string, b: string, actor: string, token: string) =>
+      orchestrateManualClip(u, t, b, actor, {
         projectId: String(deps.getProjectId()),
         fetchHtml: (target: string) => fetchWithGuards(target),
         api: clipApiFace(token),
@@ -1548,13 +1588,18 @@ export function createSrcServerHandlers(deps: SrcServerHandlerDeps): Map<string,
     try {
       // actor=ident.wecomUserid（training 教师标识口径：其他 teacher_tutor 工具
       // 怎么标识当前教师就怎么传——写入 frontmatter clipped_by / already 判重保留）
-      const outcome = await callWithAccess(deps, ident.wecomUserid, (token) => runClip(url, ident.wecomUserid, token))
+      const outcome = await callWithAccess(deps, ident.wecomUserid, (token) =>
+        manual ? runManual(url, manualTitle, manualBody, ident.wecomUserid, token) : runClip(url, ident.wecomUserid, token))
       return withIdentitySource(jsonResult({ ...outcome, reply: clipReplyText(outcome) }), ident)
     } catch (err) {
       // WebClipError = 应用级取回/提取失败（老师可读文案，正常返回防熔断）；
       // 其余错误形态（API 5xx/网络）保持抛错上抛照常计熔断。
       if (err instanceof WebClipError) {
-        return withIdentitySource(textResult(webClipErrorText(err.code)), ident)
+        // 手工直入的正文闸失败给定制文案——通用文案「可以把正文复制发我」对本模式是循环指路
+        const text = manual && err.code === "empty_content"
+          ? "粘贴的正文不达标（微信链接要求 ≥200 个可见字符，空白正文无法入库存档），请核对正文完整后再传一次。"
+          : webClipErrorText(err.code)
+        return withIdentitySource(textResult(text), ident)
       }
       throw err
     }

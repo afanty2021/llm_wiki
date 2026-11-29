@@ -94,6 +94,7 @@ function makeHandlers(
     renderPptx?: Parameters<typeof createSrcServerHandlers>[0]["renderPptx"]
     mediaExtract?: Parameters<typeof createSrcServerHandlers>[0]["mediaExtract"]
     webClip?: Parameters<typeof createSrcServerHandlers>[0]["webClip"]
+    webClipManual?: Parameters<typeof createSrcServerHandlers>[0]["webClipManual"]
   } = {},
 ) {
   const client = new LlmWikiApiClient({ baseUrl: BASE, fetchImpl })
@@ -108,6 +109,7 @@ function makeHandlers(
     renderPptx: opts.renderPptx,
     mediaExtract: opts.mediaExtract,
     webClip: opts.webClip,
+    webClipManual: opts.webClipManual,
   })
 }
 
@@ -1363,14 +1365,18 @@ function clipOutcome(overrides: Partial<ClipOutcome> = {}): ClipOutcome {
   }
 }
 
-test("web_clip·工具定义：schema 只有 url 且必填（R12：v1 无 force、无 wecom_userid 声明）", () => {
+test("web_clip·工具定义：required 仍仅 url；手工直入 title/body 可选声明；无 force、无 wecom_userid（R12 + 2026-11-29 A 案改钉）", () => {
   const tool = buildTools("src-server").find((t) => t.name === "teacher_tutor_web_clip")
   assert.ok(tool, "teacher_tutor_web_clip 必须在 src-server ListTools 中")
-  assert.deepEqual(Object.keys(tool!.inputSchema.properties), ["url"])
+  assert.deepEqual(Object.keys(tool!.inputSchema.properties), ["url", "title", "body"])
   assert.deepEqual(tool!.inputSchema.required, ["url"])
   assert.equal(tool!.inputSchema.additionalProperties, false)
+  const properties = tool!.inputSchema.properties as Record<string, { maxLength?: number }>
+  assert.ok(!("force" in properties), "R12 原意保留：无 force 参数")
+  assert.ok(!("wecom_userid" in properties), "R12 原意保留：无 wecom_userid 声明（身份由会话/身份锁管）")
+  assert.equal(properties.body?.maxLength, 100000, "手工正文长度上限进 schema")
   const description = tool!.description
-  for (const must of ["一次只收一条链接", "批量抓取", "版权风险", "公开可读的文章页", "提不了正文"]) {
+  for (const must of ["一次只收一条链接", "批量抓取", "版权风险", "公开可读的文章页", "提不了正文", "手工直入"]) {
     assert.ok(description.includes(must), `description 须含要点「${must}」`)
   }
 })
@@ -1568,4 +1574,100 @@ test("web_clip·非 WebClipError（服务端 5xx/网络）照抛上抛（计熔�
     handlers.get("teacher_tutor_web_clip")!({ wecom_userid: "t1", url: "https://example.com/x" }),
     /LLM Wiki API 500/,
   )
+})
+
+// ── web_clip·手工直入模式（2026-11-29 A 案：服务内凭证链替代一次性 manual-clip 脚本）──
+
+test("web_clip·manual：title+body 透传 webClipManual（url/title trim、actor、凭证链 token），payload 含 bodyChars", async () => {
+  const seen: Array<{ url: string; title: string; body: string; actor: string; token: string }> = []
+  const handlers = makeHandlers(async () => { throw new Error("no fetch") }, {
+    webClipManual: async (url, title, body, actor, token) => {
+      seen.push({ url, title, body, actor, token })
+      return clipOutcome({ title: "手工粘贴的文章标题", bodyChars: 312 })
+    },
+  })
+  const result = await handlers.get("teacher_tutor_web_clip")!({
+    wecom_userid: "t1",
+    url: " https://mp.weixin.qq.com/s/abc ",
+    title: "  手工粘贴的文章标题  ",
+    body: "正文段落。".repeat(60),
+  })
+  // url/title trim 后透传；actor=身份解析的 wecomUserid；token=凭证链产物
+  // （A 案要害：手工通道跑在凭证链里，不再像一次性脚本那样每运行一次 bind 轮换管理员 refresh）
+  assert.deepEqual(seen, [{
+    url: "https://mp.weixin.qq.com/s/abc",
+    title: "手工粘贴的文章标题",
+    body: "正文段落。".repeat(60),
+    actor: "t1",
+    token: "acc-tool",
+  }])
+  const payload = JSON.parse(toolText(result)) as Record<string, unknown>
+  assert.equal(payload.status, "created")
+  assert.equal(payload.bodyChars, 312)
+})
+
+test("web_clip·manual：只给其一（仅 body / 仅 title）→ 定性文案返回、webClipManual 不被调", async () => {
+  let called = 0
+  const handlers = makeHandlers(async () => { throw new Error("no fetch") }, {
+    webClipManual: async () => { called += 1; return clipOutcome() },
+  })
+  const onlyBody = await handlers.get("teacher_tutor_web_clip")!({
+    wecom_userid: "t1",
+    url: "https://mp.weixin.qq.com/s/abc",
+    body: "正文段落。".repeat(60),
+  })
+  const onlyTitle = await handlers.get("teacher_tutor_web_clip")!({
+    wecom_userid: "t1",
+    url: "https://mp.weixin.qq.com/s/abc",
+    title: "只有标题",
+  })
+  assert.equal(called, 0, "参数不完整不得触达编排层")
+  for (const result of [onlyBody, onlyTitle]) {
+    assert.ok(toolText(result).includes("title 与 body 同时提供"), "定性文案须点名缺配对")
+  }
+})
+
+test("web_clip·manual：正文超上限 → 定性文案返回、webClipManual 不被调", async () => {
+  let called = 0
+  const handlers = makeHandlers(async () => { throw new Error("no fetch") }, {
+    webClipManual: async () => { called += 1; return clipOutcome() },
+  })
+  const result = await handlers.get("teacher_tutor_web_clip")!({
+    wecom_userid: "t1",
+    url: "https://example.com/a",
+    title: "标题",
+    body: "长".repeat(100_001),
+  })
+  assert.equal(called, 0)
+  assert.ok(toolText(result).includes("超长"))
+})
+
+test("web_clip·manual：empty_content → 定制文案（不指回「复制发我」循环路）", async () => {
+  const handlers = makeHandlers(async () => { throw new Error("no fetch") }, {
+    webClipManual: async () => { throw new WebClipError("empty_content") },
+  })
+  const result = await handlers.get("teacher_tutor_web_clip")!({
+    wecom_userid: "t1",
+    url: "https://mp.weixin.qq.com/s/abc",
+    title: "标题",
+    body: "太短",
+  })
+  const text = toolText(result)
+  assert.ok(text.includes("粘贴的正文不达标"), "手工直入的正文闸失败须给定制文案")
+  assert.ok(!text.includes("可以把正文复制发我"), "不得循环指路回「复制发我」")
+})
+
+test("web_clip·manual：url trim 透传、deps 缺省装配时不走 webClip（manual 分支独立于取回路径）", async () => {
+  let fetchClipCalled = 0
+  const handlers = makeHandlers(async () => { throw new Error("no fetch") }, {
+    webClip: async () => { fetchClipCalled += 1; return clipOutcome() },
+    webClipManual: async () => clipOutcome({ title: "手工标题" }),
+  })
+  await handlers.get("teacher_tutor_web_clip")!({
+    wecom_userid: "t1",
+    url: "https://example.com/a",
+    title: "手工标题",
+    body: "正文段落。".repeat(60),
+  })
+  assert.equal(fetchClipCalled, 0, "manual 模式不得触达取回编排（deps.webClip）")
 })

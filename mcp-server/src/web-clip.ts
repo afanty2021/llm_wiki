@@ -889,6 +889,8 @@ export interface ClipOutcome {
   sourcePath: string
   pagePath: string
   jobId: string
+  /** 手工直入模式（orchestrateManualClip）携带：正文可见字符数（阈值同口径），供回执展示。 */
+  bodyChars?: number
   /** already 时携带（共享库语境 M5：回复能说「王老师已于…收藏」）。 */
   prevClippedAt?: string
   prevClippedBy?: string
@@ -938,13 +940,14 @@ function frontmatterValue(md: string, key: string): string | undefined {
  * 6. **恒 createIngestJob([sourcePath])**（I6：重复剪藏也入队——ingested_files 按
  *    路径+内容哈希现成短路，成功=近零成本 no-op、失败=自动重试，失败死局不存在）
  */
-export async function orchestrateClip(url: string, actor: string, io?: WebClipIo): Promise<ClipOutcome> {
-  const eff = io ?? defaultWebClipIo()
-  const normalized = normalizeUrl(url)
-  const fetched = await eff.fetchHtml(normalized)
-  const html = decodeBody(fetched.bytes, sniffCharset(fetched.contentType, fetched.bytes))
-  const { title, markdown } = await extractArticle(html, fetched.finalUrl)
-  const fileName = clipFileName(title, normalized)
+/** 判重→组稿→changed 才写→嵌入桩→恒入队——orchestrateClip / orchestrateManualClip 共用的写链（方案步骤 2–6）。 */
+async function commitClip(
+  eff: WebClipIo,
+  article: { title: string; body: string },
+  normalized: string,
+  actor: string,
+): Promise<ClipOutcome> {
+  const fileName = clipFileName(article.title, normalized)
   const sourcePath = `sources/clips/${fileName}`
   const pagePath = `clips/${fileName}`
 
@@ -964,7 +967,7 @@ export async function orchestrateClip(url: string, actor: string, io?: WebClipIo
   }
   const status: ClipOutcome["status"] = existing !== null ? "already" : "created"
 
-  const input: SourceMarkdownInput = { title, url: normalized, clippedAt, clippedBy, body: markdown }
+  const input: SourceMarkdownInput = { title: article.title, url: normalized, clippedAt, clippedBy, body: article.body }
   const sourceMd = buildSourceMarkdown(input)
   const changed = existing === null || existing.content !== sourceMd
   let upsert: "created" | "skipped" | "updated" = "skipped"
@@ -979,10 +982,54 @@ export async function orchestrateClip(url: string, actor: string, io?: WebClipIo
   }
   const { job_id } = await eff.api.createIngestJob([sourcePath], eff.projectId)
 
-  const outcome: ClipOutcome = { status, title, sourcePath, pagePath, jobId: job_id }
+  const outcome: ClipOutcome = { status, title: article.title, sourcePath, pagePath, jobId: job_id }
   if (status === "already") {
     outcome.prevClippedAt = prevClippedAt
     outcome.prevClippedBy = prevClippedBy
   }
   return outcome
+}
+
+export async function orchestrateClip(url: string, actor: string, io?: WebClipIo): Promise<ClipOutcome> {
+  const eff = io ?? defaultWebClipIo()
+  const normalized = normalizeUrl(url)
+  const fetched = await eff.fetchHtml(normalized)
+  const html = decodeBody(fetched.bytes, sniffCharset(fetched.contentType, fetched.bytes))
+  const { title, markdown } = await extractArticle(html, fetched.finalUrl)
+  return commitClip(eff, { title, body: markdown }, normalized, actor)
+}
+
+/**
+ * 手工正文直入编排（2026-11-29，评审残留根治 A 案）：正文由用户粘贴/转码提供——验证码墙
+ * 无法冷却解除时取回路径提不了正文，本函数跳过「取回→提取」，其余步骤 2–6 契约与
+ * orchestrateClip 完全一致（判重保留 clipped_at/by、changed 才写、恒入队）。跑在 MCP
+ * 进程内＝复用凭证链令牌，消除一次性脚本「每运行一次 bind 轮换管理员全部 refresh
+ * token」的代价。可见字符阈值与微信判定同 extractArticle 口径（零网络取回）。
+ */
+export async function orchestrateManualClip(
+  url: string,
+  title: string,
+  body: string,
+  actor: string,
+  io?: WebClipIo,
+): Promise<ClipOutcome> {
+  const eff = io ?? defaultWebClipIo()
+  const normalized = normalizeUrl(url)
+  const cleanTitle = sanitizeClipTitle(title)
+  if (cleanTitle === "") {
+    throw new WebClipError("empty_content", `empty_content: manual clip title is blank (${normalized})`)
+  }
+  const trimmedBody = body.trim()
+  if (trimmedBody === "") {
+    throw new WebClipError("empty_content", `empty_content: manual clip body is blank (${normalized})`)
+  }
+  const bodyChars = trimmedBody.replace(INVISIBLE_CHARS, "").replace(/\s+/g, "").length
+  if (isWeixinArticle(normalized) && bodyChars < WEIXIN_MIN_BODY_CHARS) {
+    throw new WebClipError(
+      "empty_content",
+      `empty_content: weixin body too short (${bodyChars} < ${WEIXIN_MIN_BODY_CHARS} visible chars) (${normalized})`,
+    )
+  }
+  const outcome = await commitClip(eff, { title: cleanTitle, body: trimmedBody }, normalized, actor)
+  return { ...outcome, bodyChars }
 }

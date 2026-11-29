@@ -26,6 +26,7 @@ import {
   fetchWithGuards,
   normalizeUrl,
   orchestrateClip,
+  orchestrateManualClip,
   parseContentType,
   pinnedLookup,
   sniffCharset,
@@ -1002,4 +1003,73 @@ test("createIngestJob·POST /projects/:id/ingest {source_paths} → {job_id}（�
     fetchImpl: recordingFetch(() => json({ status: "pending" }, 201)).fetchImpl,
   })
   await assert.rejects(() => malformed.createIngestJob(["x"]), /createIngestJob job_id: expected non-empty string/)
+})
+
+// ── orchestrateManualClip（手工正文直入；2026-11-29 评审残留根治 A 案）────────
+
+const MANUAL_BODY = "这是手工粘贴的正文段落，讨论初中英语口语教学方法与课堂实践经验总结，内容足够长以通过微信可见字符阈值。".repeat(6)
+
+test("manual·新建流：零取回（fetchHtml 不被调）、写链与 enqueue 同 orchestrateClip、bodyChars 回传", async () => {
+  const { io, calls } = fakeIo({ existing: null })
+  const outcome = await orchestrateManualClip(CLIP_URL, CLIP_TITLE, MANUAL_BODY, "李老师", io)
+
+  assert.equal(outcome.status, "created")
+  assert.equal(outcome.title, CLIP_TITLE)
+  assert.ok((outcome.bodyChars ?? 0) > 0, "manual 模式须回传 bodyChars（可见字符口径）")
+  assert.ok(!calls.some((c) => c.method === "fetchHtml"), "手工直入不得发起网络取回")
+  assert.deepEqual(
+    calls.map((c) => c.method),
+    ["getPage", "writeSource", "upsertPage", "embedPage", "createIngestJob"],
+    "写链调用序与 orchestrateClip 一致（除无 fetchHtml）",
+  )
+  const { sourcePath, pagePath } = expectedPaths()
+  assert.equal(outcome.sourcePath, sourcePath)
+  assert.equal(outcome.pagePath, pagePath)
+})
+
+test("manual·微信短正文：empty_content 立即抛、零 API 调用（同工具阈值口径）", async () => {
+  const { io, calls } = fakeIo({ existing: null })
+  await assertWebClipError(orchestrateManualClip(CLIP_URL, CLIP_TITLE, "太短", "李老师", io), "empty_content")
+  assert.equal(calls.length, 0, "正文闸失败须零 API 调用（闸在写链之前）")
+})
+
+test("manual·非微信不设阈值：短正文照常入库", async () => {
+  const { io, calls } = fakeIo({ existing: null })
+  const outcome = await orchestrateManualClip("https://example.com/a", "非微信短文", "短正文也可以入库", "李老师", io)
+  assert.equal(outcome.status, "created")
+  assert.ok(calls.some((c) => c.method === "createIngestJob"))
+})
+
+test("manual·零宽填充过不了阈值（同工具不可见字符剥除口径）", async () => {
+  const { io } = fakeIo({ existing: null })
+  // 壳正文形态：大量零宽填充 + 极少真字符——填充不计数，剥后 2 < 200 必拒
+  const padded = `${"\u200B".repeat(300)}太短`
+  await assertWebClipError(orchestrateManualClip(CLIP_URL, CLIP_TITLE, padded, "李老师", io), "empty_content")
+})
+
+test("manual·标题经 sanitizeClipTitle 清洗；空白标题抛 empty_content 且零调用", async () => {
+  const { io, calls } = fakeIo({ existing: null })
+  const outcome = await orchestrateManualClip(CLIP_URL, `  ${CLIP_TITLE}  `, MANUAL_BODY, "李老师", io)
+  assert.equal(outcome.title, CLIP_TITLE)
+  assert.ok(calls.some((c) => c.method === "getPage"), "标题合格才进写链")
+
+  const blank = fakeIo({ existing: null })
+  await assertWebClipError(orchestrateManualClip(CLIP_URL, "   \n  ", MANUAL_BODY, "李老师", blank.io), "empty_content")
+  assert.equal(blank.calls.length, 0)
+})
+
+test("manual·同文重存：clipped_at/by 原样保留 + 内容未变零写放大但仍 enqueue（I5/I6）", async () => {
+  const first = fakeIo({ existing: null, now: "2026-11-01T08:00:00.000Z" })
+  await orchestrateManualClip(CLIP_URL, CLIP_TITLE, MANUAL_BODY, "李老师", first.io)
+  const upsertCall = first.calls.find((c) => c.method === "upsertPage")!
+  const storedMd = upsertCall.args[1] as string
+
+  const second = fakeIo({ existing: { content: storedMd, updated_at: "x" }, now: "2026-11-29T09:00:00.000Z" })
+  const outcome = await orchestrateManualClip(CLIP_URL, CLIP_TITLE, MANUAL_BODY, "王老师", second.io)
+  assert.equal(outcome.status, "already")
+  assert.equal(outcome.prevClippedAt, "2026-11-01T08:00:00.000Z", "原收藏时刻保留（I5）")
+  assert.equal(outcome.prevClippedBy, "李老师", "原收藏人保留（I5）")
+  assert.ok(!second.calls.some((c) => c.method === "writeSource"), "内容未变零写放大")
+  assert.ok(!second.calls.some((c) => c.method === "upsertPage"), "内容未变不重复 upsert")
+  assert.ok(second.calls.some((c) => c.method === "createIngestJob"), "恒入队（I6）")
 })
