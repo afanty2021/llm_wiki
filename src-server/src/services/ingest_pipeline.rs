@@ -1553,6 +1553,19 @@ fn g3_all_dedup_skipped_warning(dedup_skipped_len: usize) -> String {
     format!("all {} sources dedup-skipped (unchanged content) — if a repair reingest was intended, clear ingested_files rows first (backup!)", dedup_skipped_len)
 }
 
+/// reserved 页（wiki/ 前缀：index/log/overview）不进嵌入集（2026-11-30 根因修复）：
+/// wiki/index.md 每次 ingest 全量重建（全库页面链接清单，~1.06MB → ~3k chunks），
+/// 曾随 collected 每次全嵌——oversized lone group 路由烧 bge-m3 2-3 分钟/次，且把
+/// 纯链接行灌进向量库。reserved 由 rebuild_reserved_pages 自行落库、靠 FTS 检索；
+/// 存量向量已一次性清库。纯函数单测钉不变量（同 g3 模式）；embed 与对账两处共用。
+fn embed_eligible_pages(pages: &[(String, String)]) -> Vec<(String, String)> {
+    pages
+        .iter()
+        .filter(|(p, _)| !p.starts_with("wiki/"))
+        .cloned()
+        .collect()
+}
+
 pub(crate) fn dedupe_targets(source_paths: &[String]) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
@@ -2033,8 +2046,9 @@ pub async fn run_ingest_job(
     let _ = ingest_queue::update_job_stage(state, job.id, "building_index", 100).await;
     match rebuild_reserved_pages(state, job.project_id, language).await {
         Ok(reserved) => {
+            // reserved（wiki/ 前缀三页）已由 rebuild_reserved_pages 自行落库，仅记档；
+            // 不再并入 collected——它们不进嵌入集（embed_eligible_pages 防御性过滤兜底）。
             result.updated_reserved = reserved.iter().map(|(p, _)| p.clone()).collect();
-            collected.extend(reserved);
         }
         Err(e) => result.warnings.push(format!("reserved pages: {}", e)),
     }
@@ -2063,13 +2077,17 @@ pub async fn run_ingest_job(
     if let Err(e) = ingest_queue::check_cancel(state, job.id).await {
         return Err(e);
     }
-    if !collected.is_empty() {
+    // reserved 页不进嵌入集（embed_eligible_pages 过滤 wiki/ 前缀）：collected 现已不含
+    // reserved，此过滤是钉死不变量的防御层——将来任何路径重新把 reserved 塞进 collected
+    // 也不会复活「index 每次全嵌」。对账（P1 评审④）同用过滤后集合，口径一致。
+    let embed_pages = embed_eligible_pages(&collected);
+    if !embed_pages.is_empty() {
         match crate::services::embedding::embed_and_store(
             &*state.vector_store,
             state.config.embedding.as_ref(),
             &state.http,
             job.project_id,
-            &collected,
+            &embed_pages,
         )
         .await
         {
@@ -2080,7 +2098,7 @@ pub async fn run_ingest_job(
                 }
                 // P1 评审④收官对账：embed 声称成功也要对库——旧实现单请求失败整 job
                 // 静默无向量（全库 3835 页积压教训），失败即沉淀无感知
-                let paths: Vec<String> = collected.iter().map(|(p, _)| p.clone()).collect();
+                let paths: Vec<String> = embed_pages.iter().map(|(p, _)| p.clone()).collect();
                 match sqlx::query_scalar::<_, i64>(
                     "SELECT count(*) FROM unnest($1::text[]) AS p(path) \
                      WHERE NOT EXISTS (SELECT 1 FROM embeddings e \
@@ -2092,7 +2110,7 @@ pub async fn run_ingest_job(
                 .await
                 {
                     Ok(missing) if missing > 0 => result.warnings.push(format!(
-                        "embed 对账：{}/{} collected 页缺向量（沉淀检测，须补嵌）",
+                        "embed 对账：{}/{} 待嵌页缺向量（沉淀检测，须补嵌）",
                         missing,
                         paths.len()
                     )),
@@ -4002,5 +4020,41 @@ mod tests {
             }
             other => panic!("Err 必须映射为 JobError 变体，got {:?}", other.map(|_| ())),
         }
+    }
+
+    // —— reserved 页不进嵌入集（2026-11-30 根因修复）——wiki/index.md 每次 ingest
+    // 全量重建（全库链接清单 ~3k chunks），曾随 collected 每次全嵌（oversized lone
+    // group 路由烧 bge-m3 2-3 分钟/次且灌噪音向量）。不变量：wiki/ 前缀页一律过滤。
+    #[test]
+    fn embed_eligible_excludes_wiki_prefix_pages() {
+        let collected = vec![
+            ("concepts/foo.md".to_string(), "c".to_string()),
+            ("wiki/index.md".to_string(), "i".to_string()),
+            ("entities/bar.md".to_string(), "e".to_string()),
+            ("wiki/log.md".to_string(), "l".to_string()),
+            ("wiki/overview.md".to_string(), "o".to_string()),
+            ("clips/龚亚夫访谈-bf584551.md".to_string(), "k".to_string()),
+        ];
+        let out = embed_eligible_pages(&collected);
+        let paths: Vec<&str> = out.iter().map(|(p, _)| p.as_str()).collect();
+        assert_eq!(paths, vec!["concepts/foo.md", "entities/bar.md", "clips/龚亚夫访谈-bf584551.md"]);
+    }
+
+    #[test]
+    fn embed_eligible_all_wiki_pages_yields_empty() {
+        let collected = vec![
+            ("wiki/index.md".to_string(), "i".to_string()),
+            ("wiki/log.md".to_string(), "l".to_string()),
+        ];
+        assert!(embed_eligible_pages(&collected).is_empty());
+    }
+
+    #[test]
+    fn embed_eligible_keeps_non_wiki_pages_verbatim() {
+        let collected = vec![
+            ("concepts/yan-fu.md".to_string(), "a".to_string()),
+            ("notes/self-study-learner.md".to_string(), "b".to_string()),
+        ];
+        assert_eq!(embed_eligible_pages(&collected), collected);
     }
 }
