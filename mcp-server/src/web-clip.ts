@@ -483,9 +483,11 @@ export interface GuardedResponse {
   destroy: () => void
 }
 
-/** fetchWithGuards 依赖接缝（测试注入 lookup/request；生产走 node:dns + undici）。 */
+  /** fetchWithGuards 依赖接缝（测试注入 lookup/request；生产走 node:dns + undici）。 */
 export interface FetchGuardsDeps {
   lookupAll?: (hostname: string) => Promise<LookupAddress[]>
+  /** 缺省解析路径（lookupAll 未注入且配置了 WEB_CLIP_UPSTREAM_DNS 时）的 DoH 接缝——测试注入 fake，零网络。 */
+  upstreamDns?: UpstreamDnsDeps
   requestOnce?: (url: URL, pinned: LookupAddress) => Promise<GuardedResponse>
   /** 总墙钟预算毫秒（默认 TOTAL_FETCH_BUDGET_MS；测试注入小值免等墙钟）。 */
   totalBudgetMs?: number
@@ -515,6 +517,189 @@ function raceWithTimeout<T>(p: Promise<T>, ms: number, message: string): Promise
   })
   void p.catch(() => {})
   return Promise.race([p, timeout]).finally(() => clearTimeout(timer))
+}
+
+// ── 上游 DoH 解析（2026-12-01：TUN Fake-IP 环境 vs SSRF 守卫）────────────────────
+//
+// 背景：本机代理客户端的 TUN Fake-IP 模式下，系统 resolver 对**任何**外网域名都答
+// 198.18.0.0/15 假地址（11-28～11-30 实锤 7 次「这个链接我不能安全访问」），被 SSRF 门
+// 100% 拦——门是对的（198.18/15 是 RFC 2544 benchmarking 段，不放行），错的是解析来源。
+// 处置（所有者选「MCP 侧显式配置上游 DNS」）：配置 WEB_CLIP_UPSTREAM_DNS 后改走该 DoH
+// JSON 端点取**真实**公网地址，仍过同一道门 + 连接时钉 IP 直连。端点用 IP 字面
+// （https://223.5.5.5/resolve）：自身不需要解析，HTTPS 也不会被 TUN 的 UDP:53 劫持改写。
+// 仅对上游能答出真实地址的站点有效（国内直连站点如 mp.weixin.qq.com）。
+
+/** env 名：配置后 DNS 解析改走该 DoH JSON 端点（例 https://223.5.5.5/resolve）；未配置 = 系统 resolver。 */
+export const UPSTREAM_DNS_ENV = "WEB_CLIP_UPSTREAM_DNS"
+
+/** DoH 响应体硬帽（正常应答几百字节；异常端点不得无限流）。 */
+const DOH_MAX_BYTES = 64 * 1024
+
+/** RFC 1035 记录类型：A=1、AAAA=28（CNAME=5 等其余记录跳过）。 */
+const DOH_RR_A = 1
+const DOH_RR_AAAA = 28
+
+/**
+ * 解析 env WEB_CLIP_UPSTREAM_DNS：空/未设 → undefined（走系统 resolver，原行为）；否则须为
+ * 不带 query/fragment 的 https:// 端点（去尾斜杠）。配置错了**抛错**而非静默回落——静默
+ * 回落等于回到会被 Fake-IP 拦的系统 resolver，症状与没配一样难查。
+ */
+export function upstreamDohEndpoint(env: { WEB_CLIP_UPSTREAM_DNS?: string } = process.env): string | undefined {
+  const raw = (env.WEB_CLIP_UPSTREAM_DNS ?? "").trim()
+  if (raw === "") return undefined
+  let u: URL
+  try {
+    u = new URL(raw)
+  } catch {
+    throw new Error(`${UPSTREAM_DNS_ENV} is not a valid URL: ${raw}`)
+  }
+  if (u.protocol !== "https:" || u.search !== "" || u.hash !== "") {
+    throw new Error(
+      `${UPSTREAM_DNS_ENV} must be an https:// DoH JSON endpoint without query/fragment (e.g. https://223.5.5.5/resolve): ${raw}`,
+    )
+  }
+  return u.toString().replace(/\/+$/, "")
+}
+
+/** 上游 DoH 依赖接缝（测试注入 fetchJson / fallback；生产走 undici + node:dns）。 */
+export interface UpstreamDnsDeps {
+  /** 取回 JSON（url 已含 name/type 查询）；reject = 传输层失败。 */
+  fetchJson?: (url: string, timeoutMs: number) => Promise<unknown>
+  /** DoH 传输层失败时的回落（生产 = 系统 resolver；结果照常过 SSRF 门）。 */
+  fallback?: (hostname: string) => Promise<LookupAddress[]>
+  /** 单次 DoH 请求超时（默认 DNS_TIMEOUT_MS / 2——给回落留同额预算，总预算仍由 resolveAndPin 的 race 兜）。 */
+  timeoutMs?: number
+  /** 回落事件接缝（生产记一行 stderr 供 mcp-stderr.log 定位；测试断言）。 */
+  onFallback?: (hostname: string, reason: string) => void
+}
+
+/**
+ * 生产 DoH 取回：undici GET（accept: application/dns-json，AliDNS / Google / Cloudflare 的
+ * JSON 接口同款 `?name=&type=` 形态）。非 200 / 超 DOH_MAX_BYTES / 非 JSON 一律抛错
+ * （= 传输层失败 → 回落）。导出仅为单测对着本地 http 服务验证行为。
+ */
+export async function dohFetchJson(url: string, timeoutMs: number): Promise<unknown> {
+  const res = await undiciRequest(url, {
+    headers: { accept: "application/dns-json" },
+    headersTimeout: timeoutMs,
+    bodyTimeout: timeoutMs,
+    signal: AbortSignal.timeout(timeoutMs),
+  })
+  // 常驻 noop 监听器（同 undiciRequestOnce 的 11-24 教训）：不消费/中途销毁的 body 出错
+  // 不得以 uncaught 'error' 击杀整个 MCP 进程。
+  res.body.on("error", () => {})
+  try {
+    if (res.statusCode !== 200) throw new Error(`DoH HTTP ${res.statusCode}`)
+    const chunks: Uint8Array[] = []
+    let total = 0
+    for await (const chunk of res.body) {
+      total += chunk.byteLength
+      if (total > DOH_MAX_BYTES) throw new Error(`DoH response exceeds ${DOH_MAX_BYTES} bytes`)
+      chunks.push(chunk)
+    }
+    const bytes = new Uint8Array(total)
+    let offset = 0
+    for (const chunk of chunks) {
+      bytes.set(chunk, offset)
+      offset += chunk.byteLength
+    }
+    return JSON.parse(new TextDecoder().decode(bytes)) as unknown
+  } finally {
+    res.body.destroy()
+  }
+}
+
+/** 去重保序（A 记录多查询 / CNAME 链可能重复同一地址）。 */
+function dedupeAddresses(addrs: LookupAddress[]): LookupAddress[] {
+  const seen = new Set<string>()
+  const out: LookupAddress[] = []
+  for (const a of addrs) {
+    const key = `${a.family}:${a.address}`
+    if (!seen.has(key)) {
+      seen.add(key)
+      out.push(a)
+    }
+  }
+  return out
+}
+
+/**
+ * DoH JSON 应答 → 地址列表。Status 0（NOERROR）取 Answer；Status 3（NXDOMAIN）= 域名不存在
+ * → 空列表且**不回落**（Fake-IP 下系统 resolver 对不存在的域名也答假地址，回落即误放行）；
+ * 其它 Status（SERVFAIL/REFUSED…）与畸形应答 = 上游故障 → 交调用方回落。
+ * 只认 A / AAAA 且 data 能被 isIP 解析的字面（CNAME=5 等跳过）；A 先于 AAAA（钉首个 = 优先
+ * IPv4，与 getaddrinfo 常见序一致）。
+ */
+function dohAddresses(body: unknown): { ok: true; addrs: LookupAddress[] } | { ok: false; reason: string } {
+  if (body === null || typeof body !== "object") return { ok: false, reason: "response is not a JSON object" }
+  const b = body as { Status?: unknown; Answer?: unknown }
+  if (b.Status === 3) return { ok: true, addrs: [] }
+  if (b.Status !== 0) return { ok: false, reason: `DNS status ${String(b.Status)}` }
+  const a: LookupAddress[] = []
+  const aaaa: LookupAddress[] = []
+  if (Array.isArray(b.Answer)) {
+    for (const rec of b.Answer) {
+      if (rec === null || typeof rec !== "object") continue
+      const { type, data } = rec as { type?: unknown; data?: unknown }
+      if (typeof data !== "string") continue
+      const addr = data.trim()
+      if (type === DOH_RR_A && isIP(addr) === 4) a.push({ address: addr, family: 4 })
+      else if (type === DOH_RR_AAAA && isIP(addr) === 6) aaaa.push({ address: addr, family: 6 })
+    }
+  }
+  return { ok: true, addrs: dedupeAddresses([...a, ...aaaa]) }
+}
+
+/**
+ * 造上游 DoH 解析器：A 与 AAAA 并行两查，任一传输层失败/上游故障 → 整体回落系统 resolver
+ * （全有或全无：半成功时若拿空答当「无记录」会误报 dns_failed）。回落结果照常过 SSRF 门
+ * ——代理关着时真地址照常可用；开着时回到原 ssrf_blocked，但 stderr 多一行说明 DoH 为何失败。
+ */
+export function createUpstreamLookup(
+  endpoint: string,
+  deps: UpstreamDnsDeps = {},
+): (hostname: string) => Promise<LookupAddress[]> {
+  const fetchJson = deps.fetchJson ?? dohFetchJson
+  const fallback = deps.fallback ?? ((hostname: string) => dnsLookup(hostname, { all: true }))
+  const timeoutMs = deps.timeoutMs ?? Math.floor(DNS_TIMEOUT_MS / 2)
+  const onFallback = deps.onFallback
+    ?? ((hostname: string, reason: string) =>
+      console.error(`[web-clip] upstream DoH ${endpoint} failed for ${hostname} (${reason}); falling back to system resolver`))
+  return async (hostname) => {
+    const query = (type: string) => `${endpoint}?name=${encodeURIComponent(hostname)}&type=${type}`
+    const settled = await Promise.allSettled([fetchJson(query("A"), timeoutMs), fetchJson(query("AAAA"), timeoutMs)])
+    const parsed: LookupAddress[][] = []
+    for (const s of settled) {
+      if (s.status === "rejected") {
+        onFallback(hostname, s.reason instanceof Error ? s.reason.message : String(s.reason))
+        return fallback(hostname)
+      }
+      const r = dohAddresses(s.value)
+      if (!r.ok) {
+        onFallback(hostname, r.reason)
+        return fallback(hostname)
+      }
+      parsed.push(r.addrs)
+    }
+    return dedupeAddresses([...(parsed[0] ?? []), ...(parsed[1] ?? [])])
+  }
+}
+
+/**
+ * 生产 DNS 解析策略（fetchWithGuards 的缺省 lookupAll）：未配置 WEB_CLIP_UPSTREAM_DNS →
+ * 系统 resolver（原行为，零变化）；配置了 → 上游 DoH。env 在**每次解析时**现读——
+ * endpoint 配置错误在这里抛出，被 resolveAndPin 包成 dns_failed（老师看到「链接访问失败」，
+ * mcp-stderr.log 里有配置错误原文），而不是以裸 Error 进 Hermes 熔断器。
+ */
+export function defaultClipLookup(
+  env: { WEB_CLIP_UPSTREAM_DNS?: string } = process.env,
+  deps: UpstreamDnsDeps = {},
+): (hostname: string) => Promise<LookupAddress[]> {
+  return async (hostname) => {
+    const endpoint = upstreamDohEndpoint(env)
+    if (endpoint === undefined) return dnsLookup(hostname, { all: true })
+    return createUpstreamLookup(endpoint, deps)(hostname)
+  }
 }
 
 /**
@@ -670,7 +855,9 @@ export async function undiciRequestOnce(
  * Minor-2：跨跳+慢滴总帽，超帽 AbortSignal 撕断在飞请求，慢滴不得拖长单次 MCP 调用）。
  */
 export async function fetchWithGuards(normalizedUrl: string, deps: FetchGuardsDeps = {}): Promise<FetchGuardResult> {
-  const lookupAll = deps.lookupAll ?? ((hostname: string) => dnsLookup(hostname, { all: true }))
+  // 缺省解析：lookupAll 注入优先（既有测试接缝不变）；否则按 env 选系统 resolver / 上游 DoH
+  // （2026-12-01：TUN Fake-IP 环境下系统 resolver 答假地址被门拦，见「上游 DoH 解析」节）
+  const lookupAll = deps.lookupAll ?? defaultClipLookup(process.env, deps.upstreamDns)
   const budgetMs = deps.totalBudgetMs ?? TOTAL_FETCH_BUDGET_MS
   const dnsTimeoutMs = deps.dnsTimeoutMs ?? DNS_TIMEOUT_MS
   const monoNow = deps.monoNow ?? Date.now
