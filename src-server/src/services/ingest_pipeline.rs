@@ -1553,15 +1553,19 @@ fn g3_all_dedup_skipped_warning(dedup_skipped_len: usize) -> String {
     format!("all {} sources dedup-skipped (unchanged content) — if a repair reingest was intended, clear ingested_files rows first (backup!)", dedup_skipped_len)
 }
 
-/// reserved 页（wiki/ 前缀：index/log/overview）不进嵌入集（2026-11-30 根因修复）：
-/// wiki/index.md 每次 ingest 全量重建（全库页面链接清单，~1.06MB → ~3k chunks），
-/// 曾随 collected 每次全嵌——oversized lone group 路由烧 bge-m3 2-3 分钟/次，且把
+/// reserved 三页（wiki/index.md / wiki/log.md / wiki/overview.md）不进嵌入集（2026-11-30
+/// 根因修复）：wiki/index.md 每次 ingest 全量重建（全库页面链接清单，~1.06MB → ~3k chunks），
+/// 曾随 collected 每次全嵌——oversized lone group 路由每次白烧本地 bge-m3（实测中位
+/// 约 74 s，n=22、最大 244 s；提交说明里的「2-3 分钟」量级偏高约一倍），且把
 /// 纯链接行灌进向量库。reserved 由 rebuild_reserved_pages 自行落库、靠 FTS 检索；
-/// 存量向量已一次性清库。纯函数单测钉不变量（同 g3 模式）；embed 与对账两处共用。
+/// 存量向量已一次性清库。判定位是 embedding::is_reserved_page_path（唯一事实源，精确
+/// 三页——不是 wiki/ 前缀：research/review 的 wiki/ 内容页要嵌）；本函数是 ingest 调用点
+/// 的防御层——不变量本体已下沉到 embed_and_store 咽喉点（2026-12-01 I-3），这里过滤
+/// 只为让「对账口径 = 嵌入口径」同源。纯函数单测钉不变量。
 fn embed_eligible_pages(pages: &[(String, String)]) -> Vec<(String, String)> {
     pages
         .iter()
-        .filter(|(p, _)| !p.starts_with("wiki/"))
+        .filter(|(p, _)| !crate::services::embedding::is_reserved_page_path(p))
         .cloned()
         .collect()
 }
@@ -2077,9 +2081,10 @@ pub async fn run_ingest_job(
     if let Err(e) = ingest_queue::check_cancel(state, job.id).await {
         return Err(e);
     }
-    // reserved 页不进嵌入集（embed_eligible_pages 过滤 wiki/ 前缀）：collected 现已不含
-    // reserved，此过滤是钉死不变量的防御层——将来任何路径重新把 reserved 塞进 collected
-    // 也不会复活「index 每次全嵌」。对账（P1 评审④）同用过滤后集合，口径一致。
+    // reserved 页不进嵌入集：collected 现已不含 reserved，embed_eligible_pages 是钉死
+    // 不变量的防御层——将来任何路径重新把 reserved 塞进 collected 也不会复活「index 每次
+    // 全嵌」。不变量本体另在 embed_and_store 咽喉点兜底（2026-12-01 I-3）。对账（P1 评审④）
+    // 同用过滤后集合，口径一致。
     let embed_pages = embed_eligible_pages(&collected);
     if !embed_pages.is_empty() {
         match crate::services::embedding::embed_and_store(
@@ -4024,7 +4029,9 @@ mod tests {
 
     // —— reserved 页不进嵌入集（2026-11-30 根因修复）——wiki/index.md 每次 ingest
     // 全量重建（全库链接清单 ~3k chunks），曾随 collected 每次全嵌（oversized lone
-    // group 路由烧 bge-m3 2-3 分钟/次且灌噪音向量）。不变量：wiki/ 前缀页一律过滤。
+    // group 路由每次白烧 bge-m3 中位约 74 s 且灌噪音向量）。不变量：reserved 三页
+    // （精确路径）一律过滤。判定位同源于 embedding::is_reserved_page_path（2026-12-01
+    // I-3：不变量本体在 embed_and_store 咽喉点，此处是 ingest 调用点的防御层与对账口径）。
     #[test]
     fn embed_eligible_excludes_wiki_prefix_pages() {
         let collected = vec![
@@ -4054,6 +4061,66 @@ mod tests {
         let collected = vec![
             ("concepts/yan-fu.md".to_string(), "a".to_string()),
             ("notes/self-study-learner.md".to_string(), "b".to_string()),
+        ];
+        assert_eq!(embed_eligible_pages(&collected), collected);
+    }
+
+    /// R-M4 形态（2026-11-30 评审流程级存活变异）：若将来有人把 `collected.extend(reserved)`
+    /// 加回尾段，防御层必须仍把 reserved 摘出去——reserved 追加在 collected 尾部时，
+    /// 输出 = 原 collected 原序、不含任何 wiki/ 页。
+    #[test]
+    fn embed_eligible_defends_when_reserved_appended_to_collected() {
+        let mut collected = vec![
+            ("concepts/foo.md".to_string(), "c".to_string()),
+            ("notes/bar.md".to_string(), "n".to_string()),
+        ];
+        let reserved = vec![
+            ("wiki/index.md".to_string(), "i".to_string()),
+            ("wiki/log.md".to_string(), "l".to_string()),
+            ("wiki/overview.md".to_string(), "o".to_string()),
+        ];
+        collected.extend(reserved);
+        assert_eq!(
+            embed_eligible_pages(&collected),
+            vec![
+                ("concepts/foo.md".to_string(), "c".to_string()),
+                ("notes/bar.md".to_string(), "n".to_string()),
+            ],
+        );
+    }
+
+    /// 判定位必须同源：ingest 的过滤与咽喉点 embed_and_store 的过滤用同一个函数——
+    /// 两边口径一旦分叉（比如一侧改成按 wiki/ 前缀、另一侧仍精确三页），对账就会误报/漏报，
+    /// research/review 的 wiki/ 内容页也会被一侧误摘。
+    #[test]
+    fn embed_eligible_shares_predicate_with_embedding_chokepoint() {
+        for p in [
+            "wiki/index.md",
+            "wiki/log.md",
+            "wiki/overview.md",
+            "wiki/queries/research-x.md",
+            "wiki/concepts/foo.md",
+            "wiki/anything.md",
+            "wikix/a.md",
+            "clips/wiki/a.md",
+            "notes/wiki.md",
+        ] {
+            let eligible = embed_eligible_pages(&[(p.to_string(), String::new())]);
+            assert_eq!(
+                eligible.is_empty(),
+                crate::services::embedding::is_reserved_page_path(p),
+                "{p}: ingest 过滤与咽喉点判定位分叉"
+            );
+        }
+    }
+
+    /// research / review 的 wiki/ 内容页必须仍进嵌入集（按前缀判会误摘——它们不在 ingest 的
+    /// collected 里，但本函数的口径不得与咽喉点分叉）。
+    #[test]
+    fn embed_eligible_keeps_wiki_content_pages_that_are_not_reserved() {
+        let collected = vec![
+            ("wiki/queries/research-topic-x.md".to_string(), "r".to_string()),
+            ("wiki/concepts/foo.md".to_string(), "c".to_string()),
         ];
         assert_eq!(embed_eligible_pages(&collected), collected);
     }

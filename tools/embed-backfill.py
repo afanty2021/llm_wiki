@@ -19,7 +19,11 @@ csv.field_size_limit(sys.maxsize)
 backup = {r["path"]: r["content"] for r in csv.DictReader(open(BACKUP, encoding="utf-8"))}
 
 # 现取缺向量清单（created_at DESC——170 批页面检索受损最重，优先补）
+# reserved 三页（wiki/index.md / log.md / overview.md）按设计不持有向量（2026-11-30 A 案），
+# 排除出清单——否则每轮都被当「缺向量」列为目标；服务端 embed_and_store 咽喉点也会拦
+# （2026-12-01 I-3），这里排除只为清单口径干净。
 sql = ("COPY (SELECT path, title, updated_at FROM wiki_pages wp WHERE wp.project_id=614 "
+       "AND wp.path NOT IN ('wiki/index.md','wiki/log.md','wiki/overview.md') "
        "AND NOT EXISTS (SELECT 1 FROM embeddings e WHERE e.project_id=wp.project_id "
        "AND e.wiki_page_id = wp.path) ORDER BY wp.created_at DESC) TO STDOUT WITH (FORMAT csv, HEADER true)")
 raw = os.popen('docker exec -i src-server-postgres-1 psql -U llmwiki -d llmwiki -c "%s"' % sql).read()

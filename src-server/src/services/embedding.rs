@@ -121,6 +121,23 @@ pub struct EmbedOutcome {
     pub failures: Vec<(String, String)>,
 }
 
+/// reserved 页 = 每次 ingest 由 ingest_pipeline::rebuild_reserved_pages 全量重建的三页
+/// （路径与该函数的 SQL `NOT IN (...)` 同一组字面）。
+pub const RESERVED_PAGE_PATHS: [&str; 3] = ["wiki/index.md", "wiki/log.md", "wiki/overview.md"];
+
+/// reserved 页判定——「reserved 页按设计不持有向量」这条不变量的**唯一判定位**
+/// （2026-11-30 A 案；2026-12-01 I-3 下沉到咽喉点）。
+/// wiki/index.md 每次 ingest 全量重建（全库页面链接清单 ~1.06MB → ~3k chunks），曾随
+/// collected 每次全嵌——oversized lone group 路由每次白烧本地 bge-m3（实测中位约 74 s，
+/// 11-01 以来 n=22、最大 244 s），且把纯链接行灌进向量库。reserved 靠 FTS 检索；存量向量
+/// 已于 11-30 一次性清库（manifest ~/kb-dumps/index-embed-exclusion-20261130/）。
+/// **精确匹配三页、不是 `wiki/` 前缀**：src-server 形态下 research 合成页落
+/// `wiki/queries/research-…`、review「建页」落 `wiki/concepts/…`，都是要嵌的真实内容页
+/// ——按前缀判会让它们静默失去向量（集成测试 research_test / reviews_test 钉着这两条路径）。
+pub fn is_reserved_page_path(path: &str) -> bool {
+    RESERVED_PAGE_PATHS.contains(&path)
+}
+
 /// 按页原子分组（纯函数，单测钉边界）：累计 chunk ≤ max_chunks 且页数 ≤ max_pages；
 /// 单页超 max_chunks 独占一组。零 chunk 页（空白内容）不占 chunk 预算、随组走
 /// （upsert=清空语义，行为与旧实现一致）。
@@ -163,6 +180,15 @@ pub async fn embed_and_store(
         Some(c) => c,
         None => return Ok(outcome),
     };
+    // reserved 三页过滤在咽喉点（I-3）：所有向量写入入口——pages CRUD（POST/PUT，含
+    // tools/wiki-cleanup.py trim-index、tools/embed-backfill.py 这类借 PUT 副作用补嵌的
+    // 脚本）、review 应用、research 合成、ingest 批——都汇入本函数；只靠 ingest 调用点
+    // 过滤时，其余入口都能把 wiki/index.md 嵌回且不自愈。被滤页不算失败、不记 stored。
+    let pages: Vec<(String, String)> = pages
+        .iter()
+        .filter(|(p, _)| !is_reserved_page_path(p))
+        .cloned()
+        .collect();
     if pages.is_empty() {
         return Ok(outcome);
     }
@@ -266,7 +292,9 @@ async fn embed_page_pieces(
     store.upsert_page_chunks(project_id, path, chunks).await
 }
 
-/// 单页嵌入（pages CRUD create/update 用，content 非空时）。
+/// 单页嵌入（pages CRUD create/update、review 应用、research 合成用，content 非空时）。
+/// reserved 三页按设计不持有向量：不嵌，且**自愈**清掉该页任何存量/漂移向量后返回
+/// Ok——写入 reserved 页（PUT/POST/脚本回填）不可能让它带着向量离开。
 pub async fn embed_page(
     store: &dyn VectorStore,
     cfg: Option<&EmbeddingConfig>,
@@ -275,6 +303,10 @@ pub async fn embed_page(
     path: &str,
     text: &str,
 ) -> Result<(), AppError> {
+    if is_reserved_page_path(path) {
+        let _ = delete_embedding(store, project_id, path).await;
+        return Ok(());
+    }
     let outcome = embed_and_store(store, cfg, client, project_id, &[(path.to_string(), text.to_string())])
         .await?;
     match outcome.failures.into_iter().next() {
@@ -423,5 +455,155 @@ mod tests {
     fn group_zero_chunk_pages_ride_along() {
         // 零 chunk 页不占预算，随组走（upsert=清空语义）
         assert_eq!(group_pages_for_embed(&[0, 2, 0, 2], 16, 96), vec![vec![0, 1, 2, 3]]);
+    }
+
+    // ── reserved 页不持向量：咽喉点不变量（2026-12-01 I-3）──────────────────────────
+
+    use super::{RESERVED_PAGE_PATHS, embed_and_store, embed_page, is_reserved_page_path};
+    use crate::AppError;
+    use crate::config::EmbeddingConfig;
+    use crate::services::vector_store::{ChunkHit, PageChunk, VectorStore};
+    use std::sync::Mutex;
+
+    /// 记录型假向量库：只记调用，不连库——证明「没写」比证明「写了什么」更要紧。
+    #[derive(Default)]
+    struct RecordingStore {
+        upserts: Mutex<Vec<(i32, String, usize)>>,
+        deletes: Mutex<Vec<(i32, String)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl VectorStore for RecordingStore {
+        async fn upsert_page_chunks(
+            &self,
+            project_id: i32,
+            page_id: &str,
+            chunks: Vec<PageChunk>,
+        ) -> Result<(), AppError> {
+            self.upserts.lock().unwrap().push((project_id, page_id.to_string(), chunks.len()));
+            Ok(())
+        }
+        async fn delete_page(&self, project_id: i32, page_id: &str) -> Result<(), AppError> {
+            self.deletes.lock().unwrap().push((project_id, page_id.to_string()));
+            Ok(())
+        }
+        async fn search_chunks(
+            &self,
+            _project_id: i32,
+            _query_vec: Vec<f32>,
+            _top_k_chunks: usize,
+            _top_n_pages: usize,
+        ) -> Result<Vec<ChunkHit>, AppError> {
+            Ok(vec![])
+        }
+        fn ef_search(&self) -> usize {
+            0
+        }
+    }
+
+    /// 不可达端点 + 零重试：过滤失效时任何一次嵌入尝试都会立刻以失败落进 outcome.failures
+    /// （127.0.0.1:9 无监听 → connection refused），测试既不碰网络也不拖时间。
+    fn unreachable_cfg() -> EmbeddingConfig {
+        EmbeddingConfig {
+            base_url: "http://127.0.0.1:9".to_string(),
+            model: "test".to_string(),
+            dim: 3,
+            timeout_secs: 1,
+            api_key: None,
+            chunk_size: 512,
+            overlap: 64,
+            ef_search: 40,
+            max_retries: 0,
+        }
+    }
+
+    #[test]
+    fn reserved_path_predicate_matches_exactly_three_pages() {
+        for p in RESERVED_PAGE_PATHS {
+            assert!(is_reserved_page_path(p), "{p} 须判 reserved");
+        }
+        // 不是前缀：wiki/ 下的 research / review 内容页、任意其它页都不是 reserved
+        for p in [
+            "wiki/queries/research-topic-x-2026-06-22.md",
+            "wiki/concepts/foo.md",
+            "wiki/nested/x.md",
+            "wiki/index.md.bak",
+            "Wiki/index.md",
+            "clips/wiki/index.md",
+            "notes/wiki.md",
+            "",
+        ] {
+            assert!(!is_reserved_page_path(p), "{p} 不得判 reserved");
+        }
+    }
+
+    #[tokio::test]
+    async fn embed_and_store_reserved_only_input_is_noop_without_http_or_store() {
+        let store = RecordingStore::default();
+        let cfg = unreachable_cfg();
+        let outcome = embed_and_store(
+            &store,
+            Some(&cfg),
+            &reqwest::Client::new(),
+            614,
+            &[
+                ("wiki/index.md".to_string(), "# 全库链接清单".repeat(5000)),
+                ("wiki/log.md".to_string(), "日志".repeat(300)),
+                ("wiki/overview.md".to_string(), "概览".repeat(300)),
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome.stored, 0);
+        assert!(outcome.failures.is_empty(), "reserved 页不得进 failures（不是失败，是设计内不嵌）: {:?}", outcome.failures);
+        assert!(store.upserts.lock().unwrap().is_empty(), "假库零写入");
+    }
+
+    #[tokio::test]
+    async fn embed_and_store_mixed_input_filters_reserved_keeps_wiki_content_pages() {
+        // 阳性对照：同批里 wiki/ 前缀的 research 内容页（非 reserved）照常进入嵌入流程
+        // （此处到不可达端点 → 落 failures），证明过滤是「只摘三页」而非「按前缀摘」或「整批丢弃」
+        let store = RecordingStore::default();
+        let cfg = unreachable_cfg();
+        let outcome = embed_and_store(
+            &store,
+            Some(&cfg),
+            &reqwest::Client::new(),
+            614,
+            &[
+                ("wiki/index.md".to_string(), "链接清单".repeat(3000)),
+                ("wiki/queries/research-topic-x.md".to_string(), "# Research brief".repeat(50)),
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome.stored, 0, "端点不可达：无页成功");
+        let failed: Vec<&str> = outcome.failures.iter().map(|(p, _)| p.as_str()).collect();
+        assert_eq!(failed, vec!["wiki/queries/research-topic-x.md"], "只有非 reserved 页走到嵌入；reserved 不在 failures 里");
+        assert!(store.upserts.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn embed_page_reserved_self_heals_by_deleting_and_never_upserts() {
+        for reserved in RESERVED_PAGE_PATHS {
+            let store = RecordingStore::default();
+            let cfg = unreachable_cfg();
+            embed_page(&store, Some(&cfg), &reqwest::Client::new(), 614, reserved, "链接清单")
+                .await
+                .unwrap();
+            assert_eq!(*store.deletes.lock().unwrap(), vec![(614, reserved.to_string())], "自愈：清掉 {reserved} 的存量向量");
+            assert!(store.upserts.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn embed_page_non_reserved_is_untouched_by_self_heal_branch() {
+        // 自愈分支只属 reserved 三页：research / review 的 wiki/ 内容页与普通页即便 cfg=None
+        // （no-op）也不得触发删除——否则 review/research 页的向量会被误清
+        for p in ["notes/a.md", "wiki/queries/research-topic-x.md", "wiki/concepts/foo.md"] {
+            let store = RecordingStore::default();
+            embed_page(&store, None, &reqwest::Client::new(), 614, p, "正文").await.unwrap();
+            assert!(store.deletes.lock().unwrap().is_empty(), "{p} 不得被删向量");
+        }
     }
 }
