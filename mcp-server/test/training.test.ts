@@ -5,7 +5,7 @@ import path from "node:path"
 import { test } from "node:test"
 
 import { LlmWikiApiClient, resolveApiForm } from "../src/api-client.js"
-import { TeacherCredentialStore, ToolArgumentError, createSrcServerHandlers, formatSearchResults, joinTLink } from "../src/training.js"
+import { TeacherCredentialStore, ToolArgumentError, createSrcServerHandlers, formatSearchResults, joinTLink, trainingToolDefinitions } from "../src/training.js"
 import { assertSrcServerEnv, buildTools } from "../src/index.js"
 import { CLIP_SNIPPET_UNTRUSTED_NOTICE, WebClipError, type ClipOutcome } from "../src/web-clip.js"
 
@@ -95,6 +95,8 @@ function makeHandlers(
     mediaExtract?: Parameters<typeof createSrcServerHandlers>[0]["mediaExtract"]
     webClip?: Parameters<typeof createSrcServerHandlers>[0]["webClip"]
     webClipManual?: Parameters<typeof createSrcServerHandlers>[0]["webClipManual"]
+    /** 手工直入硬开关（2026-12-01 I-4B）：缺省 false=普通教师侧；手工直入用例显式传 true。 */
+    allowManualClip?: boolean
   } = {},
 ) {
   const client = new LlmWikiApiClient({ baseUrl: BASE, fetchImpl })
@@ -110,6 +112,7 @@ function makeHandlers(
     mediaExtract: opts.mediaExtract,
     webClip: opts.webClip,
     webClipManual: opts.webClipManual,
+    allowManualClip: opts.allowManualClip === true,
   })
 }
 
@@ -1365,9 +1368,19 @@ function clipOutcome(overrides: Partial<ClipOutcome> = {}): ClipOutcome {
   }
 }
 
-test("web_clip·工具定义：required 仍仅 url；手工直入 title/body 可选声明；无 force、无 wecom_userid（R12 + 2026-11-29 A 案改钉）", () => {
-  const tool = buildTools("src-server").find((t) => t.name === "teacher_tutor_web_clip")
-  assert.ok(tool, "teacher_tutor_web_clip 必须在 src-server ListTools 中")
+test("web_clip·工具定义：required 仍仅 url；无 force、无 wecom_userid（R12）；手工直入 title/body 仅 allowManualClip=true 时暴露（2026-12-01 I-4B 硬开关）", () => {
+  // 关闭侧（普通教师 lt-tutor profile：不配 TRAINING__ALLOW_MANUAL_CLIP）：schema 只有 url，
+  // description 不得教模型手工直入
+  const closed = buildTools("src-server", { allowManualClip: false }).find((t) => t.name === "teacher_tutor_web_clip")
+  assert.ok(closed, "teacher_tutor_web_clip 必须在 src-server ListTools 中")
+  assert.deepEqual(Object.keys(closed!.inputSchema.properties), ["url"], "未开放：schema 只有 url")
+  assert.deepEqual(closed!.inputSchema.required, ["url"])
+  assert.equal(closed!.inputSchema.additionalProperties, false)
+  assert.ok(!closed!.description.includes("手工直入"), "未开放：description 不教手工直入")
+
+  // 开放侧（主 profile TRAINING__ALLOW_MANUAL_CLIP=1）：既有契约全部保留
+  const tool = buildTools("src-server", { allowManualClip: true }).find((t) => t.name === "teacher_tutor_web_clip")
+  assert.ok(tool)
   assert.deepEqual(Object.keys(tool!.inputSchema.properties), ["url", "title", "body"])
   assert.deepEqual(tool!.inputSchema.required, ["url"])
   assert.equal(tool!.inputSchema.additionalProperties, false)
@@ -1376,9 +1389,56 @@ test("web_clip·工具定义：required 仍仅 url；手工直入 title/body 可
   assert.ok(!("wecom_userid" in properties), "R12 原意保留：无 wecom_userid 声明（身份由会话/身份锁管）")
   assert.equal(properties.body?.maxLength, 100000, "手工正文长度上限进 schema")
   const description = tool!.description
-  for (const must of ["一次只收一条链接", "批量抓取", "版权风险", "公开可读的文章页", "提不了正文", "手工直入"]) {
+  for (const must of ["一次只收一条链接", "批量抓取", "版权风险", "公开可读的文章页", "提不了正文", "手工直入", "≥200", "≥500"]) {
     assert.ok(description.includes(must), `description 须含要点「${must}」`)
   }
+})
+
+test("web_clip·I-4B 关闭侧：传 title/body（含只给其一、空串）一律硬拒、零触达编排层、不走取回", async () => {
+  let manualCalled = 0
+  let fetchCalled = 0
+  const handlers = makeHandlers(async () => { throw new Error("no fetch") }, {
+    webClip: async () => { fetchCalled += 1; return clipOutcome() },
+    webClipManual: async () => { manualCalled += 1; return clipOutcome() },
+  }) // allowManualClip 缺省 false
+  for (const args of [
+    { wecom_userid: "t1", url: "https://mp.weixin.qq.com/s/abc", title: "标题", body: "正文段落。".repeat(60) },
+    { wecom_userid: "t1", url: "https://mp.weixin.qq.com/s/abc", body: "正文段落。".repeat(60) },
+    { wecom_userid: "t1", url: "https://mp.weixin.qq.com/s/abc", title: "只有标题" },
+    { wecom_userid: "t1", url: "https://mp.weixin.qq.com/s/abc", title: "  ", body: "   " },
+  ]) {
+    const result = await handlers.get("teacher_tutor_web_clip")!(args)
+    assert.ok(toolText(result).includes("未开放手工正文直入"), "关闭侧须给定性文案")
+    assert.ok(result.content.some((c) => c.text.includes('identity_source: "system"')), "仍带 identity_source")
+  }
+  assert.equal(manualCalled, 0, "关闭侧不得触达手工直入编排")
+  assert.equal(fetchCalled, 0, "关闭侧带 title/body 时不得静默降级成取回")
+  // 关闭侧只传 url：取回路径照常
+  await handlers.get("teacher_tutor_web_clip")!({ wecom_userid: "t1", url: "https://mp.weixin.qq.com/s/abc" })
+  assert.equal(fetchCalled, 1, "关闭侧 url-only 照常取回")
+})
+
+test("web_clip·I-4B fail-closed 不变量：deps 不带 allowManualClip（undefined）= 关闭", async () => {
+  let manualCalled = 0
+  // 绕过 makeHandlers（它总是显式传布尔），直接按生产形态装配但省略开关
+  const handlers = createSrcServerHandlers({
+    client: new LlmWikiApiClient({ baseUrl: BASE, fetchImpl: async () => { throw new Error("no fetch") } }),
+    store: stubStore(),
+    getProjectId: () => 42,
+    getPublicTBase: () => BASE,
+    webClipManual: async () => { manualCalled += 1; return clipOutcome() },
+  })
+  const result = await handlers.get("teacher_tutor_web_clip")!({
+    wecom_userid: "t1",
+    url: "https://mp.weixin.qq.com/s/abc",
+    title: "标题",
+    body: "正文段落。".repeat(60),
+  })
+  assert.ok(toolText(result).includes("未开放手工正文直入"))
+  assert.equal(manualCalled, 0)
+  // 工具定义缺省（无 options）同样关闭：ListTools 不暴露 title/body
+  const noOpt = trainingToolDefinitions().find((t) => t.name === "teacher_tutor_web_clip")!
+  assert.deepEqual(Object.keys(noOpt.inputSchema.properties), ["url"], "trainingToolDefinitions() 无参 = 关闭")
 })
 
 test("web_clip·created：透传 url/actor/token → 结构化结果 + 现成 reply + identity_source", async () => {
@@ -1585,6 +1645,7 @@ test("web_clip·manual：title+body 透传 webClipManual（url/title trim、acto
       seen.push({ url, title, body, actor, token })
       return clipOutcome({ title: "手工粘贴的文章标题", bodyChars: 312 })
     },
+    allowManualClip: true,
   })
   const result = await handlers.get("teacher_tutor_web_clip")!({
     wecom_userid: "t1",
@@ -1610,6 +1671,7 @@ test("web_clip·manual：只给其一（仅 body / 仅 title）→ 定性文案�
   let called = 0
   const handlers = makeHandlers(async () => { throw new Error("no fetch") }, {
     webClipManual: async () => { called += 1; return clipOutcome() },
+    allowManualClip: true,
   })
   const onlyBody = await handlers.get("teacher_tutor_web_clip")!({
     wecom_userid: "t1",
@@ -1631,6 +1693,7 @@ test("web_clip·manual：正文超上限 → 定性文案返回、webClipManual 
   let called = 0
   const handlers = makeHandlers(async () => { throw new Error("no fetch") }, {
     webClipManual: async () => { called += 1; return clipOutcome() },
+    allowManualClip: true,
   })
   const result = await handlers.get("teacher_tutor_web_clip")!({
     wecom_userid: "t1",
@@ -1640,11 +1703,21 @@ test("web_clip·manual：正文超上限 → 定性文案返回、webClipManual 
   })
   assert.equal(called, 0)
   assert.ok(toolText(result).includes("超长"))
+  // 边界钉（2026-12-01 M-d2：上限常量 100_000→99_999 的变异此前存活）：恰好 100_000 必须放行
+  const atLimit = await handlers.get("teacher_tutor_web_clip")!({
+    wecom_userid: "t1",
+    url: "https://example.com/a",
+    title: "标题",
+    body: "长".repeat(100_000),
+  })
+  assert.equal(called, 1, "恰好 100_000 字符 = 上限内，须触达编排层")
+  assert.ok(!toolText(atLimit).includes("超长"))
 })
 
 test("web_clip·manual：empty_content → 定制文案（不指回「复制发我」循环路）", async () => {
   const handlers = makeHandlers(async () => { throw new Error("no fetch") }, {
     webClipManual: async () => { throw new WebClipError("empty_content") },
+    allowManualClip: true,
   })
   const result = await handlers.get("teacher_tutor_web_clip")!({
     wecom_userid: "t1",
@@ -1662,6 +1735,7 @@ test("web_clip·manual：url trim 透传、deps 缺省装配时不走 webClip（
   const handlers = makeHandlers(async () => { throw new Error("no fetch") }, {
     webClip: async () => { fetchClipCalled += 1; return clipOutcome() },
     webClipManual: async () => clipOutcome({ title: "手工标题" }),
+    allowManualClip: true,
   })
   await handlers.get("teacher_tutor_web_clip")!({
     wecom_userid: "t1",

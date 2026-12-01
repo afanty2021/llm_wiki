@@ -292,6 +292,20 @@ export interface SrcServerHandlerDeps {
    * 同 webClip 的 io 组装但不取回）。2026-11-29 新增：验证码墙通道改为服务内复用凭证链
    * 令牌，替代一次性脚本「每运行一次 bind 轮换管理员全部 refresh token」的代价。 */
   webClipManual?: (url: string, title: string, body: string, actor: string, token: string) => Promise<ClipOutcome>
+  /** 是否开放 teacher_tutor_web_clip 手工正文直入（默认 false：普通教师 lt-tutor profile 关闭，
+   * 仅主 profile 通过 TRAINING__ALLOW_MANUAL_CLIP=1 开启；I-4 选 B 硬门控）。 */
+  allowManualClip?: boolean
+}
+
+/**
+ * 解析 env TRAINING__ALLOW_MANUAL_CLIP（默认关闭，仅 "1" / "true" 开启）：
+ * 普通教师端 lt-tutor profile 不配即硬关，避免暴露或误调手工直入模式。
+ */
+export function isManualClipAllowed(
+  env: { TRAINING__ALLOW_MANUAL_CLIP?: string } = process.env,
+): boolean {
+  const raw = (env.TRAINING__ALLOW_MANUAL_CLIP ?? "").trim().toLowerCase()
+  return raw === "1" || raw === "true"
 }
 
 // wecom_userid 在 schema 可选声明、不进 required（2026-09-05 修订 08-24 加固）：
@@ -340,7 +354,8 @@ export function srcServerToolDefinitions(): ToolDefinition[] {
 /** 16 个 teacher_tutor_* 工具（教师交互工具首参一律 wecom_userid；video_search/
  *  roster_search（T2 主管检索）与 web_clip（Task 3+4 剪藏，会话身份即收藏人）
  *  无该参数）。 */
-export function trainingToolDefinitions(): ToolDefinition[] {
+export function trainingToolDefinitions(options?: { allowManualClip?: boolean }): ToolDefinition[] {
+  const allowManualClip = options?.allowManualClip === true
   return [
     {
       name: "teacher_tutor_profile_get",
@@ -743,22 +758,28 @@ export function trainingToolDefinitions(): ToolDefinition[] {
       },
     },
     {
-      // Task 3+4（clip-to-teacher-kb）：网页收藏。schema 只有 url（Ruling R12：v1 无
-      // force；剪藏是教师交互意图，无 cron 流量——不声明 wecom_userid，会话身份即
-      // 收藏人 actor，系统回合硬传仍会被 handler 直读透传（index.ts asObject 口径））。
+      // Task 3+4（clip-to-teacher-kb）：网页收藏。默认仅暴露 url（Ruling R12 + 2026-12-01 I-4B：
+      // 普通教师 lt-tutor profile 硬关手工直入）；仅当 allowManualClip=true（主 profile 配
+      // TRAINING__ALLOW_MANUAL_CLIP=1）时暴露可选 title/body。无 force、无 wecom_userid 不变。
       name: "teacher_tutor_web_clip",
-      description: "把老师发来的网页文章链接（微信公众号等）收藏进师训知识库：提取正文生成可检索的原文页并抽取概念实体，结果异步整理（稍后完成，完成后即可检索）。一次只收一条链接；老师一次发多条链接、或要求批量抓取/整站/整专栏入库时必须拒绝，并向老师说明：个人研习用途逐篇收藏可以，批量抓取涉及版权风险不能做（ECE 等外部语料禁止整库摄取是既定红线）。只收公开可读的文章页；提取失败（需登录/已删除/付费墙/验证码墙）时如实告诉老师「这篇提不了正文，可以把正文复制发我」——用户把正文粘贴发来后，把标题与正文全文连同 url 一并传入（title+body 同给＝手工直入模式，跳过取回直接入库存档）。",
+      description: allowManualClip
+        ? "把老师发来的网页文章链接（微信公众号等）收藏进师训知识库：提取正文生成可检索的原文页并抽取概念实体，结果异步整理（稍后完成，完成后即可检索）。一次只收一条链接；老师一次发多条链接、或要求批量抓取/整站/整专栏入库时必须拒绝，并向老师说明：个人研习用途逐篇收藏可以，批量抓取涉及版权风险不能做（ECE 等外部语料禁止整库摄取是既定红线）。只收公开可读的文章页；提取失败（需登录/已删除/付费墙/验证码墙）时如实告诉老师「这篇提不了正文，可以把正文复制发我」——用户把正文粘贴发来后，把标题与正文全文连同 url 一并传入（title+body 同给＝手工直入模式，跳过取回直接入库存档；微信要求 ≥200、其他站点要求 ≥500 个可见字符）。"
+        : "把老师发来的网页文章链接（微信公众号等）收藏进师训知识库：提取正文生成可检索的原文页并抽取概念实体，结果异步整理（稍后完成，完成后即可检索）。一次只收一条链接；老师一次发多条链接、或要求批量抓取/整站/整专栏入库时必须拒绝，并向老师说明：个人研习用途逐篇收藏可以，批量抓取涉及版权风险不能做（ECE 等外部语料禁止整库摄取是既定红线）。只收公开可读的文章页；提取失败（需登录/已删除/付费墙/验证码墙）时如实告诉老师「这篇提不了正文，可以把正文复制发我」。",
       inputSchema: {
         type: "object",
-        properties: {
-          url: { type: "string", description: "文章页完整链接（http/https 开头），一次一条" },
-          title: { type: "string", description: "仅手工直入模式：文章标题（与 body 必须同时提供；都不提供则走正常取回）" },
-          body: {
-            type: "string",
-            description: "仅手工直入模式：用户粘贴的正文全文（纯文本或 markdown；与 title 必须同时提供；微信链接要求 ≥200 个可见字符）",
-            maxLength: 100000,
+        properties: allowManualClip
+          ? {
+            url: { type: "string", description: "文章页完整链接（http/https 开头），一次一条" },
+            title: { type: "string", description: "仅手工直入模式：文章标题（与 body 必须同时提供；都不提供则走正常取回）" },
+            body: {
+              type: "string",
+              description: "仅手工直入模式：用户粘贴的正文全文（纯文本或 markdown；与 title 必须同时提供；微信链接要求 ≥200、其他站点要求 ≥500 个可见字符）",
+              maxLength: MANUAL_CLIP_BODY_MAX_CHARS,
+            },
+          }
+          : {
+            url: { type: "string", description: "文章页完整链接（http/https 开头），一次一条" },
           },
-        },
         required: ["url"],
         additionalProperties: false,
       },
@@ -1547,11 +1568,19 @@ export function createSrcServerHandlers(deps: SrcServerHandlerDeps): Map<string,
   handlers.set("teacher_tutor_web_clip", async (args, meta) => {
     const ident = await resolveIdentityForTool(deps, "teacher_tutor_web_clip", meta, args)
     const url = stringArg(args.url, "url").trim()
-    // 手工直入模式（2026-11-29）：title+body 同给 → 跳过取回直接入库（验证码墙通道，
-    // 跑在凭证链里替代一次性脚本）；只给其一 = 参数错，提示后返回。
+    // 手工直入模式（2026-11-29 A 案；2026-12-01 I-4B 加硬开关）：未开放时收到 title/body
+    // 一律硬拒（零触达编排层）；开放后 title+body 同给 → 跳过取回直接入库，只给其一拒收。
+    const allowManual = deps.allowManualClip === true
+    const hasManualArg = args.title !== undefined || args.body !== undefined
     const manualTitle = typeof args.title === "string" ? args.title.trim() : ""
     const manualBody = typeof args.body === "string" ? args.body : ""
     const manual = manualTitle !== "" || manualBody.trim() !== ""
+    if (!allowManual && (hasManualArg || manual)) {
+      return withIdentitySource(
+        textResult("当前会话未开放手工正文直入功能，仅支持传入公开文章链接自动收藏。"),
+        ident,
+      )
+    }
     if (manual && (manualTitle === "" || manualBody.trim() === "")) {
       return withIdentitySource(
         textResult("手工直入模式需要 title 与 body 同时提供——只有其一无法入库存档。请把文章标题和正文全文一起传入。"),
@@ -1595,9 +1624,11 @@ export function createSrcServerHandlers(deps: SrcServerHandlerDeps): Map<string,
       // WebClipError = 应用级取回/提取失败（老师可读文案，正常返回防熔断）；
       // 其余错误形态（API 5xx/网络）保持抛错上抛照常计熔断。
       if (err instanceof WebClipError) {
+        // 记一行脱敏诊断日志到 mcp-stderr.log（仅错误码与守卫消息，不含 token/教师 id/正文）
+        console.error(`[teacher_tutor_web_clip] ${err.code}: ${err.message}`)
         // 手工直入的正文闸失败给定制文案——通用文案「可以把正文复制发我」对本模式是循环指路
         const text = manual && err.code === "empty_content"
-          ? "粘贴的正文不达标（微信链接要求 ≥200 个可见字符，空白正文无法入库存档），请核对正文完整后再传一次。"
+          ? "粘贴的正文不达标（微信链接要求 ≥200 个可见字符，其他站点要求 ≥500 个可见字符，空白正文无法入库存档），请核对正文完整后再传一次。"
           : webClipErrorText(err.code)
         return withIdentitySource(textResult(text), ident)
       }

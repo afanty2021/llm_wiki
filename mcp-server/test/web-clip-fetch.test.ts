@@ -1033,11 +1033,62 @@ test("manual·微信短正文：empty_content 立即抛、零 API 调用（同�
   assert.equal(calls.length, 0, "正文闸失败须零 API 调用（闸在写链之前）")
 })
 
-test("manual·非微信不设阈值：短正文照常入库", async () => {
-  const { io, calls } = fakeIo({ existing: null })
-  const outcome = await orchestrateManualClip("https://example.com/a", "非微信短文", "短正文也可以入库", "李老师", io)
+test("manual·非微信阈值 500（2026-12-01 I-2，与取回路径 Readability 500 对齐）：499 拒、500 过", async () => {
+  const short = fakeIo({ existing: null })
+  await assertWebClipError(
+    orchestrateManualClip("https://example.com/a", "非微信短文", "字".repeat(499), "李老师", short.io),
+    "empty_content",
+  )
+  assert.equal(short.calls.length, 0, "非微信 499 可见字符：闸失败须零 API 调用")
+
+  const exact = fakeIo({ existing: null })
+  const outcome = await orchestrateManualClip("https://example.com/a", "非微信正文", "字".repeat(500), "李老师", exact.io)
   assert.equal(outcome.status, "created")
-  assert.ok(calls.some((c) => c.method === "createIngestJob"))
+  assert.equal(outcome.bodyChars, 500)
+  assert.ok(exact.calls.some((c) => c.method === "createIngestJob"))
+})
+
+test("manual·非微信阈值按可见字符计：字符间空白与零宽填充不计入（同 extractArticle 口径）", async () => {
+  // 499 个真字符，字符之间夹空白与零宽（夹在中间——首尾的会被 body.trim() 先剥掉，
+  // 练不到计数函数自身的剥除）；全部计入则 1497 ≥ 500 会误放行
+  const padded = Array.from({ length: 499 }, () => "字").join(" \u200B\t")
+  assert.ok(padded.length >= 1000, "夹具自检：含空白后总长远超阈值")
+  const { io, calls } = fakeIo({ existing: null })
+  await assertWebClipError(orchestrateManualClip("https://example.com/a", "填充壳", padded, "李老师", io), "empty_content")
+  assert.equal(calls.length, 0)
+})
+
+test("manual·空白正文闸（M-j：函数内 trimmedBody === \"\" 分支此前无钉）：纯空白 → empty_content 且零调用", async () => {
+  const { io, calls } = fakeIo({ existing: null })
+  await assertWebClipError(orchestrateManualClip(CLIP_URL, CLIP_TITLE, "   \n\t  ", "李老师", io), "empty_content")
+  assert.equal(calls.length, 0)
+})
+
+test("manual·URL scheme 校验（M3：与 fetchWithGuards 同口径）：非 http/https → bad_scheme 且零调用", async () => {
+  for (const bad of ["ftp://example.com/a", "javascript:alert(1)", "file:///etc/passwd", "data:text/html,hi"]) {
+    const { io, calls } = fakeIo({ existing: null })
+    await assertWebClipError(
+      orchestrateManualClip(bad, CLIP_TITLE, MANUAL_BODY, "李老师", io),
+      "bad_scheme",
+    )
+    assert.equal(calls.length, 0, `${bad} 不得触达写链`)
+  }
+})
+
+test("manual·clip_mode 来源标记（I-1）：md 与 upsertPage frontmatter 带 clip_mode: manual，载荷带 clipMode；取回路径不带", async () => {
+  const manual = fakeIo({ existing: null })
+  const outcome = await orchestrateManualClip(CLIP_URL, CLIP_TITLE, MANUAL_BODY, "李老师", manual.io)
+  const written = manual.calls.find((c) => c.method === "writeSource")!.args[1] as string
+  assert.match(written, /clip_mode: "manual"/, "手工页 md 须带 clip_mode: manual")
+  const fm = manual.calls.find((c) => c.method === "upsertPage")!.args[2] as Record<string, unknown>
+  assert.equal(fm.clip_mode, "manual", "upsertPage frontmatter 须带 clip_mode")
+  assert.equal(outcome.clipMode, "manual")
+
+  // 阳性对照：取回路径产物不带 clip_mode（存量页零写放大：同文判重不被标记打破）
+  const fetched = fakeIo({ existing: null })
+  await orchestrateClip(CLIP_URL, "李老师", fetched.io)
+  const fetchedMd = fetched.calls.find((c) => c.method === "writeSource")!.args[1] as string
+  assert.ok(!fetchedMd.includes("clip_mode"), "取回路径不得带 clip_mode（存量同文判重兼容）")
 })
 
 test("manual·零宽填充过不了阈值（同工具不可见字符剥除口径）", async () => {

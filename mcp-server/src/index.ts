@@ -33,6 +33,7 @@ import {
   createSrcServerHandlers,
   fileNotFoundText,
   formatSearchResults,
+  isManualClipAllowed,
   srcServerToolDefinitions,
   trainingToolDefinitions,
   truncateText,
@@ -236,9 +237,13 @@ function desktopToolDefinitions(): ToolDefinition[] {
  *   llm_wiki_read_file），计数由 training.test.ts「只注册 18 工具」钉住；其余桌面工具
  *   （status/projects/set_project/files/reviews/chat/graph/rescan/embed/write_page）不注册。
  */
-export function buildTools(form: ApiForm = apiForm): ToolDefinition[] {
+export function buildTools(
+  form: ApiForm = apiForm,
+  options?: { allowManualClip?: boolean },
+): ToolDefinition[] {
   if (form === "src-server") {
-    return [...srcServerToolDefinitions(), ...trainingToolDefinitions()]
+    const allowManualClip = options?.allowManualClip ?? isManualClipAllowed(process.env)
+    return [...srcServerToolDefinitions(), ...trainingToolDefinitions({ allowManualClip })]
   }
   return desktopToolDefinitions()
 }
@@ -257,6 +262,7 @@ function getSrcHandlers(): Map<string, SrcToolHandler> {
       store,
       getProjectId: resolveTrainingProjectId,
       getPublicTBase: () => (process.env.PUBLIC_T_BASE ?? DEFAULT_PUBLIC_T_BASE).trim() || DEFAULT_PUBLIC_T_BASE,
+      allowManualClip: isManualClipAllowed(process.env),
     })
   }
   return srcHandlers

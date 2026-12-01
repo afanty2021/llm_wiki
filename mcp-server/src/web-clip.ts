@@ -378,12 +378,17 @@ export function decodeBody(body: Uint8Array, encoding: string): string {
 
 // ── §4.2/§4.3 源文件组稿 ───────────────────────────────────────────────────
 
+/** 剪藏入库模式：取回路径缺省（保持存量页零写放大兼容）；手工直入模式显式落 "manual"。 */
+export type ClipMode = "fetched" | "manual"
+
 export interface SourceMarkdownInput {
   title: string
   url: string
   clippedAt: string
   clippedBy: string
   body: string
+  /** 仅手工直入模式传 "manual"；取回路径缺省。 */
+  clipMode?: ClipMode
 }
 
 /** 剪藏页 frontmatter（Task 2 新增单一事实源：md 组稿与 upsertPage 请求体共用）。 */
@@ -393,17 +398,22 @@ export interface ClipFrontmatter {
   clipped_at: string
   clipped_by: string
   via: "teacher-tutor"
+  clip_mode?: "manual"
 }
 
 /** provenance 字段对象（键=英文短键，评审 M8）：POST /pages 的 frontmatter 体。 */
 export function clipFrontmatter(o: SourceMarkdownInput): ClipFrontmatter {
-  return {
+  const fm: ClipFrontmatter = {
     title: o.title,
     source_url: o.url,
     clipped_at: o.clippedAt,
     clipped_by: o.clippedBy,
     via: "teacher-tutor",
   }
+  if (o.clipMode === "manual") {
+    fm.clip_mode = "manual"
+  }
+  return fm
 }
 
 /** YAML 双引号标量转义（\ 与 "）。 */
@@ -439,6 +449,7 @@ export function buildSourceMarkdown(o: SourceMarkdownInput): string {
     `clipped_at: ${yamlQuote(fm.clipped_at)}`,
     `clipped_by: ${yamlQuote(fm.clipped_by)}`,
     `via: "teacher-tutor"`,
+    ...(fm.clip_mode !== undefined ? [`clip_mode: ${yamlQuote(fm.clip_mode)}`] : []),
   ]
   return `---\n${frontmatter.join("\n")}\n---\n\n${CLIP_UNTRUSTED_NOTICE}\n\n${o.body}`
 }
@@ -789,12 +800,23 @@ export interface ExtractedArticle {
 export const WEIXIN_MIN_BODY_CHARS = 200
 
 /**
+ * 非微信链接的手工直入正文阈值（可见字符；2026-12-01 所有者拍板 500，与取回路径 Readability
+ * DEFAULT_CHAR_THRESHOLD: 500 对齐，防止片段/几句话直接落进共享知识库）。
+ */
+export const MANUAL_NON_WEIXIN_MIN_BODY_CHARS = 500
+
+/**
  * 计数前剥除的不可见字符（首轮评审 R1：修前 300 个零宽空格即可过阈值，落一个检索不到东西
  * 的页却回「已收藏」）。Unicode「其它」类（Cc 控制 / Cf 格式——零宽空格、软连字符、双向
  * 控制等 / Co 私用 / Cs 代理 / Cn 未分配），加不属该类的空壳字符：谚文填充符（含
  * U+1160 HANGUL JUNGSEONG FILLER，同为 Lo 且非 \s）、盲文空白、组合符连接符与变体选择符（Mn）。
  */
 const INVISIBLE_CHARS = /[\p{C}\u115F\u1160\u3164\uFFA0\u2800]|[\u034F\uFE00-\uFE0F\u{E0100}-\u{E01EF}]/gu
+
+/** 可见字符计数（extractArticle 与 orchestrateManualClip 同源口径：先剥不可见字符再去空白）。 */
+export function countVisibleChars(text: string): number {
+  return text.replace(INVISIBLE_CHARS, "").replace(/\s+/g, "").length
+}
 
 /** 微信公众号文章判定（取回终 URL 的主机名；非微信页不享受揭开与阈值的待遇）。 */
 function isWeixinArticle(url: string): boolean {
@@ -843,7 +865,7 @@ export async function extractArticle(html: string, url: string): Promise<Extract
       throw new WebClipError("empty_content", `empty_content: extracted markdown is blank (${url})`)
     }
     // 阈值只数可见字符：先剥不可见字符再去空白（纯零宽填充的壳页过不了阈值）
-    const bodyChars = (article.textContent ?? "").replace(INVISIBLE_CHARS, "").replace(/\s+/g, "").length
+    const bodyChars = countVisibleChars(article.textContent ?? "")
     if (weixin && bodyChars < WEIXIN_MIN_BODY_CHARS) {
       throw new WebClipError(
         "empty_content",
@@ -891,6 +913,8 @@ export interface ClipOutcome {
   jobId: string
   /** 手工直入模式（orchestrateManualClip）携带：正文可见字符数（阈值同口径），供回执展示。 */
   bodyChars?: number
+  /** 手工直入模式（orchestrateManualClip）携带："manual"，与落库 frontmatter.clip_mode 同源。 */
+  clipMode?: "manual"
   /** already 时携带（共享库语境 M5：回复能说「王老师已于…收藏」）。 */
   prevClippedAt?: string
   prevClippedBy?: string
@@ -946,6 +970,7 @@ async function commitClip(
   article: { title: string; body: string },
   normalized: string,
   actor: string,
+  clipMode?: ClipMode,
 ): Promise<ClipOutcome> {
   const fileName = clipFileName(article.title, normalized)
   const sourcePath = `sources/clips/${fileName}`
@@ -967,7 +992,14 @@ async function commitClip(
   }
   const status: ClipOutcome["status"] = existing !== null ? "already" : "created"
 
-  const input: SourceMarkdownInput = { title: article.title, url: normalized, clippedAt, clippedBy, body: article.body }
+  const input: SourceMarkdownInput = {
+    title: article.title,
+    url: normalized,
+    clippedAt,
+    clippedBy,
+    body: article.body,
+    ...(clipMode === "manual" ? { clipMode } : {}),
+  }
   const sourceMd = buildSourceMarkdown(input)
   const changed = existing === null || existing.content !== sourceMd
   let upsert: "created" | "skipped" | "updated" = "skipped"
@@ -1000,11 +1032,11 @@ export async function orchestrateClip(url: string, actor: string, io?: WebClipIo
 }
 
 /**
- * 手工正文直入编排（2026-11-29，评审残留根治 A 案）：正文由用户粘贴/转码提供——验证码墙
- * 无法冷却解除时取回路径提不了正文，本函数跳过「取回→提取」，其余步骤 2–6 契约与
- * orchestrateClip 完全一致（判重保留 clipped_at/by、changed 才写、恒入队）。跑在 MCP
- * 进程内＝复用凭证链令牌，消除一次性脚本「每运行一次 bind 轮换管理员全部 refresh
- * token」的代价。可见字符阈值与微信判定同 extractArticle 口径（零网络取回）。
+ * 手工正文直入编排（2026-11-29，评审残留根治 A 案；2026-12-01 收口 I-1/I-2/M3/M6）：正文由
+ * 管理员粘贴/转码提供——验证码墙无法冷却解除时取回路径提不了正文，本函数跳过「取回→提取」，
+ * 其余步骤 2–6 契约与 orchestrateClip 一致（判重保留 clipped_at/by、changed 才写、恒入队），
+ * 并在 frontmatter 与返回载荷显式标记 clip_mode: "manual"（I-1）。URL 校验与 fetchWithGuards
+ * 同口径（仅 http/https，M3）；可见字符阈值微信 ≥200、非微信 ≥500（I-2）。
  */
 export async function orchestrateManualClip(
   url: string,
@@ -1015,6 +1047,10 @@ export async function orchestrateManualClip(
 ): Promise<ClipOutcome> {
   const eff = io ?? defaultWebClipIo()
   const normalized = normalizeUrl(url)
+  const parsedUrl = new URL(normalized)
+  if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
+    throw new WebClipError("bad_scheme", `bad_scheme: ${parsedUrl.protocol} (only http/https)`)
+  }
   const cleanTitle = sanitizeClipTitle(title)
   if (cleanTitle === "") {
     throw new WebClipError("empty_content", `empty_content: manual clip title is blank (${normalized})`)
@@ -1023,13 +1059,16 @@ export async function orchestrateManualClip(
   if (trimmedBody === "") {
     throw new WebClipError("empty_content", `empty_content: manual clip body is blank (${normalized})`)
   }
-  const bodyChars = trimmedBody.replace(INVISIBLE_CHARS, "").replace(/\s+/g, "").length
-  if (isWeixinArticle(normalized) && bodyChars < WEIXIN_MIN_BODY_CHARS) {
+  const bodyChars = countVisibleChars(trimmedBody)
+  const weixin = isWeixinArticle(normalized)
+  const minChars = weixin ? WEIXIN_MIN_BODY_CHARS : MANUAL_NON_WEIXIN_MIN_BODY_CHARS
+  if (bodyChars < minChars) {
+    const kind = weixin ? "weixin" : "manual non-weixin"
     throw new WebClipError(
       "empty_content",
-      `empty_content: weixin body too short (${bodyChars} < ${WEIXIN_MIN_BODY_CHARS} visible chars) (${normalized})`,
+      `empty_content: ${kind} body too short (${bodyChars} < ${minChars} visible chars) (${normalized})`,
     )
   }
-  const outcome = await commitClip(eff, { title: cleanTitle, body: trimmedBody }, normalized, actor)
-  return { ...outcome, bodyChars }
+  const outcome = await commitClip(eff, { title: cleanTitle, body: trimmedBody }, normalized, actor, "manual")
+  return { ...outcome, bodyChars, clipMode: "manual" }
 }
