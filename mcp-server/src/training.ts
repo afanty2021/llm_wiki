@@ -323,7 +323,7 @@ export function srcServerToolDefinitions(): ToolDefinition[] {
   return [
     {
       name: "llm_wiki_search",
-      description: "Search the training wiki project using the src-server hybrid keyword/vector retrieval (GET /api/v1/search).",
+      description: "Search the training wiki project using the src-server hybrid keyword/vector search endpoint (GET /api/v1/search).",
       inputSchema: {
         type: "object",
         properties: {

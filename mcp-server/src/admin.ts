@@ -37,7 +37,7 @@ export function adminToolDefinitions(): ToolDefinition[] {
     {
       name: "training_overview",
       description:
-        "Read-only admin overview of the LT teacher-training system: per-teacher "
+        "Read-only admin overview of the LT teacher-training system; per-teacher "
         + "learning-plan/item/event aggregates with a 7-day window (teacher count, "
         + "onboarding states, viewed/completed items, last activity). Answers questions "
         + "like 「现在有几位老师在学习」「老师们的学习进度怎么样」. No parameters.",
