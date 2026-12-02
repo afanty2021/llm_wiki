@@ -49,6 +49,36 @@ fn is_transient_msg(msg: &str) -> bool {
         || m.contains("http 429") || m.contains("api error 429") || m.contains("rate limit")
 }
 
+/// 限流判定（job 级退避分档用）：三模式与 is_transient_* 同源（"rate limit" 承重——
+/// 429 在 llm_stream.rs 前置映射 RateLimited，不以 "API error 429" 形态出现）。
+pub fn is_rate_limited_job_err(e: &AppError) -> bool {
+    let msg = match e {
+        AppError::LlmApiError(msg) | AppError::InternalError(msg) => msg.to_lowercase(),
+        _ => return false,
+    };
+    msg.contains("http 429") || msg.contains("api error 429") || msg.contains("rate limit")
+}
+
+/// job 级瞬态重试的退避时长（attempt = 当前 retry_count）。
+///
+/// 非限流瞬态沿用 embedding::backoff_delay（1s/2s/4s——为「连接被拒毫秒级撞满 3 次
+/// 预算」设计，queue-reliability spec §6.2）。限流单独分档 30s/2m/5m：429 归入瞬态
+/// （ingest-concurrency spec §7，r1 G-1）时沿用了这组秒级退避，但限流的恢复窗是
+/// 分钟级（zai 1302 速率限制 / 并发突发 429），秒级三连重试必然全数再撞——
+/// 2026-12-02 clip ecbf2309 实证：8 秒内四次全拒后永久 failed，而教师端 clip 时
+/// 已收到「收藏成功」。5h 用量上限（1308）仍救不了（429 映射为无 body 的
+/// RateLimited，分不出重置点），那类照旧 failed、人工重提。默认单消费者，退避
+/// 期间队列阻塞（每 job 最长 7.5 分钟）——限流期间后续 job 同样会撞，接受。
+pub fn job_retry_delay(e: &AppError, attempt: u32) -> std::time::Duration {
+    const RATE_LIMIT_SECS: [u64; 3] = [30, 120, 300];
+    if is_rate_limited_job_err(e) {
+        return std::time::Duration::from_secs(
+            *RATE_LIMIT_SECS.get(attempt as usize).unwrap_or(&RATE_LIMIT_SECS[2]),
+        );
+    }
+    crate::services::embedding::backoff_delay(attempt)
+}
+
 // ── 模型 ──
 
 #[derive(Debug, Clone, sqlx::FromRow, serde::Serialize)]
@@ -408,7 +438,7 @@ pub async fn update_item_state(state: &AppState, job_id: Uuid, path: &str, item_
 
 #[cfg(test)]
 mod tests {
-    use super::{next_status, is_transient_job_err};
+    use super::{next_status, is_transient_job_err, job_retry_delay};
     use crate::AppError;
 
     #[test]
@@ -457,5 +487,33 @@ mod tests {
         )));
         // 非瞬态面不受影响
         assert!(!is_transient_job_err(&AppError::LlmApiError("HTTP 400 content violation".into())));
+    }
+
+    #[test]
+    fn rate_limited_job_err_backs_off_minute_scale() {
+        use std::time::Duration;
+        // all-failed 承重文本（429 前置映射 RateLimited，经 warnings join 以 InternalError 到达 worker）
+        let e = AppError::InternalError(
+            "Internal error: all 1 source(s) failed: process sources/clips/x.md: LLM API error: step1: Rate limited".into(),
+        );
+        assert_eq!(job_retry_delay(&e, 0), Duration::from_secs(30));
+        assert_eq!(job_retry_delay(&e, 1), Duration::from_secs(120));
+        assert_eq!(job_retry_delay(&e, 2), Duration::from_secs(300));
+        // 超出档位（max_retries 调大后）封顶末档，不 panic
+        assert_eq!(job_retry_delay(&e, 9), Duration::from_secs(300));
+        // LlmApiError 直传形态同款分档
+        assert_eq!(job_retry_delay(&AppError::LlmApiError("embed HTTP 429: busy".into()), 0), Duration::from_secs(30));
+    }
+
+    #[test]
+    fn other_transient_job_err_keeps_fast_backoff() {
+        use std::time::Duration;
+        // 连接被拒等快速失败瞬态沿用 embedding::backoff_delay 1s/2s/4s（spec queue-reliability §6.2）
+        let e = AppError::IoError(std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "x"));
+        assert_eq!(job_retry_delay(&e, 0), Duration::from_secs(1));
+        assert_eq!(job_retry_delay(&e, 1), Duration::from_secs(2));
+        assert_eq!(job_retry_delay(&e, 2), Duration::from_secs(4));
+        let e = AppError::LlmApiError("step1: API error 503: upstream down".into());
+        assert_eq!(job_retry_delay(&e, 2), Duration::from_secs(4));
     }
 }

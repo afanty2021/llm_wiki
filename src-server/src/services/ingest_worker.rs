@@ -136,11 +136,13 @@ async fn worker_loop(state: AppState) {
                 let transient = crate::services::ingest_queue::is_transient_job_err(&e);
                 let under_budget = job.retry_count < job.max_retries;
                 if transient && under_budget {
+                    // 限流与其余瞬态分档退避（ingest_queue::job_retry_delay：秒级三连对 429 必然再撞）
+                    let delay = crate::services::ingest_queue::job_retry_delay(&e, job.retry_count as u32);
                     tracing::warn!(
-                        "job {} transient err (attempt {}/{}): {}——retry after backoff",
-                        job_id, job.retry_count, job.max_retries, e
+                        "job {} transient err (attempt {}/{}): {}——retry after backoff {:?}",
+                        job_id, job.retry_count, job.max_retries, e, delay
                     );
-                    tokio::time::sleep(crate::services::embedding::backoff_delay(job.retry_count as u32)).await;
+                    tokio::time::sleep(delay).await;
                     let _ = crate::services::ingest_queue::mark_job_retry_pending(&state, job_id, &e.to_string())
                         .await;
                 } else {
