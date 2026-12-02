@@ -924,9 +924,25 @@ const WEB_CLIP_ERROR_TEXT: Record<string, string> = {
   empty_content: "这篇提不了正文（可能已删除、需登录、付费墙，或内容太短、以图片为主），可以把正文复制发我",
 }
 
-function webClipErrorText(code: string): string {
-  return WEB_CLIP_ERROR_TEXT[code]
-    ?? `这篇收藏失败了（未预期的错误 ${code}）。请稍后再试，或把文章正文复制发我。`
+/** 开启态（手工直入可用）的未知码兜底。 */
+const WEB_CLIP_FALLBACK_TEXT = "这篇收藏失败了（未预期的错误 {code}）。请稍后再试，或把文章正文复制发我。"
+
+/**
+ * 关闭态（allowManualClip=false，即普通教师的 lt-tutor profile）替换文案：该形态下工具 schema 无
+ * title/body、传了也硬拒——叫老师「把正文复制发我」是把他引向一条收不了的通道。只列含粘贴
+ * 指引的条目，其余错误码两种形态共用。
+ */
+const WEB_CLIP_ERROR_TEXT_MANUAL_CLOSED: Record<string, string> = {
+  empty_content: "这篇提不了正文（可能已删除、需登录、付费墙，或内容太短、以图片为主），这篇暂时收藏不了，请换一篇公开可读的文章链接",
+}
+const WEB_CLIP_FALLBACK_TEXT_MANUAL_CLOSED = "这篇收藏失败了（未预期的错误 {code}），请稍后再试"
+
+/** 老师可读文案。`manualAvailable=false` 时把「把正文复制发我」类指引换成关闭态说法。 */
+function webClipErrorText(code: string, opts?: { manualAvailable?: boolean }): string {
+  const manualAvailable = opts?.manualAvailable === true
+  const table = manualAvailable ? WEB_CLIP_ERROR_TEXT : WEB_CLIP_ERROR_TEXT_MANUAL_CLOSED
+  const fallback = manualAvailable ? WEB_CLIP_FALLBACK_TEXT : WEB_CLIP_FALLBACK_TEXT_MANUAL_CLOSED
+  return (table[code] ?? WEB_CLIP_ERROR_TEXT[code] ?? fallback).replace("{code}", code)
 }
 
 /** 回执里「谁收藏过」的码点上限：clipped_by 取自库内既有页的 frontmatter，不是本工具独占写入。 */
@@ -1629,7 +1645,7 @@ export function createSrcServerHandlers(deps: SrcServerHandlerDeps): Map<string,
         // 手工直入的正文闸失败给定制文案——通用文案「可以把正文复制发我」对本模式是循环指路
         const text = manual && err.code === "empty_content"
           ? "粘贴的正文不达标（微信链接要求 ≥200 个可见字符，其他站点要求 ≥500 个可见字符，空白正文无法入库存档），请核对正文完整后再传一次。"
-          : webClipErrorText(err.code)
+          : webClipErrorText(err.code, { manualAvailable: allowManual })
         return withIdentitySource(textResult(text), ident)
       }
       throw err

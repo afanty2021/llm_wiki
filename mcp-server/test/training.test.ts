@@ -1594,7 +1594,8 @@ test("web_clip·错误码全集 → 老师可读文案映射（任务书 B.5 硬
     ["bad_content_type", /^这不是可收藏的文章页 \/ 内容过大$/],
     ["too_large", /^这不是可收藏的文章页 \/ 内容过大$/],
     ["undecodable", /^页面编码异常读不了$/],
-    ["empty_content", /^这篇提不了正文（可能已删除、需登录、付费墙，或内容太短、以图片为主），可以把正文复制发我$/],
+    // makeHandlers 缺省 allowManualClip=false（= lt-tutor 形态）：empty_content 走关闭态文案，不指路粘贴（R2 M-A1）
+    ["empty_content", /^这篇提不了正文（可能已删除、需登录、付费墙，或内容太短、以图片为主），这篇暂时收藏不了，请换一篇公开可读的文章链接$/],
   ]
   for (const [code, pattern] of expectations) {
     const handlers = makeHandlers(async () => { throw new Error("no fetch") }, {
@@ -1728,6 +1729,30 @@ test("web_clip·manual：empty_content → 定制文案（不指回「复制发�
   const text = toolText(result)
   assert.ok(text.includes("粘贴的正文不达标"), "手工直入的正文闸失败须给定制文案")
   assert.ok(!text.includes("可以把正文复制发我"), "不得循环指路回「复制发我」")
+})
+
+test("web_clip·关闭态（lt-tutor profile）：fetch 撞 empty_content / 未知码不得指路「把正文复制发我」（2026-12-02 R2 M-A1）", async () => {
+  // 手工直入硬关时工具 schema 无 title/body、传了也被硬拒——教师撞验证码墙 / 付费墙时
+  // 若文案仍叫他把正文粘贴过来，等于把他引向一条收不了的通道。
+  for (const code of ["empty_content", "some_unexpected_code"]) {
+    const handlers = makeHandlers(async () => { throw new Error("no fetch") }, {
+      webClip: async () => { throw new WebClipError(code) },
+      allowManualClip: false,
+    })
+    const result = await handlers.get("teacher_tutor_web_clip")!({ wecom_userid: "t1", url: "https://example.com/x" })
+    const text = toolText(result)
+    assert.ok(!text.includes("复制发我"), `code=${code} 关闭态不得指路粘贴正文，实得：${text}`)
+    assert.ok(text.length > 0, `code=${code} 关闭态仍须有老师可读文案`)
+  }
+})
+
+test("web_clip·开启态（主 profile）：empty_content 保留「复制发我」指引——手工通道可用时不该被关掉", async () => {
+  const handlers = makeHandlers(async () => { throw new Error("no fetch") }, {
+    webClip: async () => { throw new WebClipError("empty_content") },
+    allowManualClip: true,
+  })
+  const result = await handlers.get("teacher_tutor_web_clip")!({ wecom_userid: "t1", url: "https://example.com/x" })
+  assert.ok(toolText(result).includes("可以把正文复制发我"), "开启态保留粘贴指引")
 })
 
 test("web_clip·manual：url trim 透传、deps 缺省装配时不走 webClip（manual 分支独立于取回路径）", async () => {

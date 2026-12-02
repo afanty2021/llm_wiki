@@ -304,7 +304,11 @@ pub async fn embed_page(
     text: &str,
 ) -> Result<(), AppError> {
     if is_reserved_page_path(path) {
-        let _ = delete_embedding(store, project_id, path).await;
+        // 自愈失败必须留痕：静默吞掉 = reserved 页带着存量向量离开而运维零线索。仍返回 Ok——
+        // 删除幂等，下一次写入 reserved 页会再试（A-I-1）。
+        if let Err(e) = delete_embedding(store, project_id, path).await {
+            tracing::warn!("reserved 页 {path} 自愈删向量失败（下次写入重试）: {e}");
+        }
         return Ok(());
     }
     let outcome = embed_and_store(store, cfg, client, project_id, &[(path.to_string(), text.to_string())])
@@ -594,6 +598,70 @@ mod tests {
             assert_eq!(*store.deletes.lock().unwrap(), vec![(614, reserved.to_string())], "自愈：清掉 {reserved} 的存量向量");
             assert!(store.upserts.lock().unwrap().is_empty());
         }
+    }
+
+    /// delete_page 必失败的 store——模拟瞬时 PG 错 / 锁超时。
+    struct DeleteFailsStore;
+    #[async_trait::async_trait]
+    impl VectorStore for DeleteFailsStore {
+        async fn upsert_page_chunks(
+            &self,
+            _project_id: i32,
+            _page_id: &str,
+            _chunks: Vec<PageChunk>,
+        ) -> Result<(), AppError> {
+            panic!("reserved 页不得 upsert")
+        }
+        async fn delete_page(&self, _project_id: i32, _page_id: &str) -> Result<(), AppError> {
+            Err(AppError::ResourceNotFound("lock timeout".into()))
+        }
+        async fn search_chunks(
+            &self,
+            _project_id: i32,
+            _query_vec: Vec<f32>,
+            _top_k_chunks: usize,
+            _top_n_pages: usize,
+        ) -> Result<Vec<ChunkHit>, AppError> {
+            Ok(vec![])
+        }
+        fn ef_search(&self) -> usize {
+            0
+        }
+    }
+
+    #[tokio::test]
+    async fn embed_page_reserved_self_heal_failure_is_logged_not_swallowed() {
+        // 自愈删除失败必须留痕（A-I-1）：这是不变量的执行路径，静默吞掉 = reserved 页带着存量
+        // 向量离开而运维零线索。留痕后仍返回 Ok——删除幂等，下一次写入 reserved 页会再试。
+        // subscriber 只装在本线程（tokio::test 默认 current-thread），guard 出作用域即还原。
+        // 写入端用稳定的 `MakeWriter for Arc<W>` impl——它要求 `&W: Write`，故 Write 实现在
+        // 共享引用上（内部锁），TestWriter 是 nightly-only 不可用。
+        #[derive(Default)]
+        struct Capture(std::sync::Mutex<String>);
+        impl std::io::Write for &Capture {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().push_str(&String::from_utf8_lossy(buf));
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let capture = std::sync::Arc::new(Capture::default());
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_target(false)
+            .with_writer(capture.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let result = embed_page(&DeleteFailsStore, None, &reqwest::Client::new(), 1, "wiki/index.md", "x").await;
+        drop(_guard);
+        let logged = capture.0.lock().unwrap().clone();
+        assert!(result.is_ok(), "留痕后仍须 Ok（删除幂等，下次写入重试）");
+        assert!(
+            logged.contains("WARN") && logged.contains("wiki/index.md") && logged.contains("lock timeout"),
+            "自愈删除失败须留 WARN 含页路径与错误，实得：{logged:?}"
+        );
     }
 
     #[tokio::test]
