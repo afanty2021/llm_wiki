@@ -104,7 +104,9 @@ pub struct IngestJob {
     pub started_at: Option<chrono::DateTime<chrono::Utc>>,
     pub finished_at: Option<chrono::DateTime<chrono::Utc>>,
     /// delayed 状态的到期时间（1308 用量上限重置点 + 缓冲）；其余状态 NULL。
-    /// 021 迁移引入——先迁移后起新二进制（旧代码 SELECT * 对多余列无感）。
+    /// 021 迁移引入——旧代码 SELECT * 对多余列无感。部署序铁律（M-5，2026-12-03 评审）：
+    /// **先 `sqlx migrate run` 再重启 src-server**——次序颠倒时新二进制所有 SELECT 读
+    /// 路径 500 而 enqueue（RETURNING id）反成功 =「入队成功永远查不到」混合态。
     pub run_at: Option<chrono::DateTime<chrono::Utc>>,
     pub retry_count: i32,
     pub max_retries: i32,
@@ -353,9 +355,13 @@ pub async fn request_cancel(state: &AppState, job_id: Uuid) -> Result<(), AppErr
 }
 
 /// 标记 cancelled（pipeline check_cancel 命中时调）。
+/// run_at 一并清（M-2②，2026-12-03 评审）：running 态 job 本不该有 run_at，兜底清掉
+/// 防止任何路径把 cancelled 行留在「终态 + 非空 run_at」的矛盾形态（tick 取消臂同口径）。
 pub async fn mark_job_cancelled(state: &AppState, job_id: Uuid) -> Result<(), AppError> {
-    sqlx::query("UPDATE ingest_jobs SET status='cancelled', finished_at=NOW() WHERE id=$1")
-        .bind(job_id).execute(&state.db).await?;
+    sqlx::query(
+        "UPDATE ingest_jobs SET status='cancelled', finished_at=NOW(), run_at=NULL WHERE id=$1",
+    )
+    .bind(job_id).execute(&state.db).await?;
     emit_job_event(state, job_id, "job_cancelled", serde_json::json!({}));
     Ok(())
 }
@@ -425,15 +431,20 @@ pub async fn mark_job_delayed(
 }
 
 /// 30s 调度 tick / recover_pending 共用：扫 run_at 到期的 delayed job 结算。
-/// cancel_requested 已置的（等待期用户反悔）直接终态；其余回 pending、清 run_at、
-/// LPUSH 重投（UPDATE→LPUSH 次序与 mark_job_retry_pending 一致，LPUSH 失败由重启
-/// recover 兜底）。未到期 delayed 原地不动。返回重投数（不含取消）。
+/// cancel_requested 已置的（等待期用户反悔）直接终态——**不等 run_at**（C-2，2026-12-03
+/// 评审：固定 5h 窗下反悔最长被拖满整个等待期才结算）；取消臂条件 UPDATE（M-2①）：
+/// SELECT→UPDATE 窗口内 manual_retry 重投的 job 降级 no-op，不被改写成 cancelled。
+/// 其余回 pending、清 run_at、LPUSH 重投（UPDATE→LPUSH 次序与 mark_job_retry_pending
+/// 一致，LPUSH 失败由重启 recover 兜底）。未到期且未取消的 delayed 原地不动。
+/// **error 列有意不清**（评审 M-2③ 的取舍）：残留旧 marker 是 handle_job_error 过期臂
+/// 递增退避（C-1）的记忆源，清掉即抹掉「上一轮等了多久」的信号。
 pub async fn requeue_due_delayed(
     state: &AppState,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<usize, AppError> {
     let due: Vec<(Uuid, bool)> = sqlx::query_as(
-        "SELECT id, cancel_requested FROM ingest_jobs WHERE status='delayed' AND run_at <= $1",
+        "SELECT id, cancel_requested FROM ingest_jobs
+         WHERE status='delayed' AND (run_at <= $1 OR cancel_requested)",
     )
     .bind(now)
     .fetch_all(&state.db)
@@ -441,7 +452,18 @@ pub async fn requeue_due_delayed(
     let mut requeued = 0;
     for (id, cancel_requested) in due {
         if cancel_requested {
-            mark_job_cancelled(state, id).await?;
+            // 条件守卫 + 清 run_at（M-2①②）：与重投臂对称的降级 no-op，终态不留
+            // 非 NULL run_at 残留。
+            let affected = sqlx::query(
+                "UPDATE ingest_jobs SET status='cancelled', finished_at=NOW(), run_at=NULL
+                 WHERE id=$1 AND status='delayed'",
+            )
+            .bind(id)
+            .execute(&state.db).await?
+            .rows_affected();
+            if affected > 0 {
+                emit_job_event(state, id, "job_cancelled", serde_json::json!({}));
+            }
             continue;
         }
         // 条件守卫：并发改走（manual_retry/下个 tick 叠副本）降级为 no-op

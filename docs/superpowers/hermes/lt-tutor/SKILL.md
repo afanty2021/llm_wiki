@@ -61,9 +61,9 @@ description: LT 师训学习助手（企业微信lt-tutor通道专用）：答�
 | `teacher_tutor_record_ask` | 每次提问后记录一次 | `payload`（至少含 `question`，可附实际查询词） | 确认 |
 | `teacher_tutor_plan_create` | 生成清单 | `title`、`reason`、`origin`（会话 `"chat"` / 周报 `"weekly"`）、`items`（3-5 个：`kind`/`target_ref`/`label`，媒体可带 `timecode_start_s`/`timecode_end_s`）；**不传 `period_key`** | `{plan, items, link}`；link 为完整 `/s/` 短链；items 含条目 `id` |
 | `teacher_tutor_plan_list` | 对齐计划；查看清单 | 可选 `status`（`"active"`/`"archived"`）；主管回合带 `wecom_userid` 查目标教师 | 计划数组（新→旧；含 `id`/`title`/计数，**不含条目 id**） |
-| `teacher_tutor_item_complete` | 记录条目完成 | `item_id`（只能来自 `plan_create` 返回，勿猜） | 完成确认（幂等） |
+| `teacher_tutor_item_complete` | 记录条目完成 | `item_id`（只能来自 `plan_create` 返回，勿猜）；**系统/cron 回合必带 `wecom_userid`**（交互回合不传） | 完成确认（幂等） |
 | `teacher_tutor_plan_link` | 链接打不开时取新链 | `plan_id` | 新的完整 `/s/` 短链 |
-| `teacher_tutor_progress` | 问进度 | 无 | 全部计划（含计数）+ 最近学习事件 |
+| `teacher_tutor_progress` | 问进度 | 无；**系统/cron 回合必带 `wecom_userid`**（交互回合不传） | 全部计划（含计数）+ 最近学习事件 |
 | `teacher_tutor_video_search` | 按关键词搜视频（主管流程找视频；教师侧视频讨论定位转录页同用，见 §4-8） | `q`（必填）、可选 `limit` | 候选数组：`slug`/`title`/`transcript_page_path`/`duration_s` |
 | `teacher_tutor_roster_search` | 按姓名/userid 片段查教师名册（**仅主管会话可用**；人名→userid 唯一合法来源） | `q`（必填）、可选 `limit` | `{wecom_userid, display_name}` 数组 |
 | `teacher_tutor_listening_audio` | 图片对话经老师确认后合成听力 mp3（**流程 6**） | 参数与全流程见 `references/flow-listening-audio.md`（`dialogue`/`title`；慢速版 `speed:0.85`） | 成功含 **`MEDIA:` 行（§1 回显）**；量级超限返回分段引导 |

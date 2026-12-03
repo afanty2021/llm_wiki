@@ -162,6 +162,45 @@ describe("WebIngestPanel", () => {
     expect(screen.queryByText(/限流等待超时/)).toBeNull()
   })
 
+  it("处理态贴近 5min 上限后进 delayed：延迟跳不折算处理计数，恢复后仍能到完成（M-6）", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    uploadFile.mockImplementation(async (_pid: number, file: File) => ({
+      name: file.name,
+      path: `raw/sources/${file.name}`,
+      size: file.size,
+    }))
+    triggerIngest.mockResolvedValue({ job_id: "job-7", status: "pending" })
+    // 脚本化：149 处理跳（贴 POLL_MAX=150）→ 4 delayed 跳 → 恢复 2 跳 → succeeded。
+    // 上一用例只跳 3 次 delayed，双计数器实现被误改成单计数器（delayed 折算处理计数）
+    // 时照样绿；本用例把处理计数顶到上限边缘——折算即 149+1 越限误报「摄取超时」→ 红。
+    let polls = 0
+    getIngestJob.mockImplementation(async () => {
+      polls++
+      if (polls <= 149) return { id: "job-7", status: "running", progress: 50, stage: "generating" }
+      if (polls <= 153) return { id: "job-7", status: "delayed", progress: 10, stage: "parsing", run_at: "2026-12-03T09:35:27Z" }
+      if (polls <= 155) return { id: "job-7", status: "running", progress: 60, stage: "generating" }
+      return { id: "job-7", status: "succeeded", progress: 100, stage: "succeeded" }
+    })
+
+    const { WebIngestPanel } = await import("./web-ingest-panel")
+    render(<WebIngestPanel projectId={1} onDone={() => {}} />)
+    fireEvent.change(screen.getByLabelText(/upload/i), {
+      target: { files: [new File(["x"], "g.md")] },
+    })
+    fireEvent.click(screen.getByRole("button", { name: /ingest|摄取/i }))
+
+    await vi.advanceTimersByTimeAsync(0)
+    for (let i = 0; i < 149; i++) await vi.advanceTimersByTimeAsync(2000) // 149 处理跳
+    await vi.advanceTimersByTimeAsync(2000) // 第 150 跳 = delayed 首跳
+    await waitFor(() => expect(screen.getAllByText(/限流等待中/)).toBeTruthy())
+    for (let i = 0; i < 3; i++) await vi.advanceTimersByTimeAsync(30_000) // delayed 跳（30s 间隔）
+    await vi.advanceTimersByTimeAsync(30_000) // → 恢复处理（计数清零重算）
+    for (let i = 0; i < 2; i++) await vi.advanceTimersByTimeAsync(2000) // running + succeeded
+    await waitFor(() => expect(screen.getByText(/完成/)).toBeTruthy())
+    expect(screen.queryByText(/摄取超时/)).toBeNull()
+    expect(screen.queryByText(/限流等待超时/)).toBeNull()
+  })
+
   it("stage 中文映射：processing → 处理中（新枚举）且未知 stage 裸透传", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true })
     uploadFile.mockImplementation(async (_pid: number, file: File) => ({

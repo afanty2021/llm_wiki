@@ -160,33 +160,95 @@ async fn worker_loop(state: AppState) {
 /// ① 带重置点的限流（1308）→ mark_job_delayed：不 sleep（消费者立即释放）、
 ///    不入队（Redis 零占用）、**不耗重试预算**——marker 由 llm_stream::reset_marker
 ///    写入 Display，经 step1 前缀 + warnings join 后仍在，parse_reset_point 反解。
+///    marker 只在限流类错误上解析（is_rate_limited_job_err 先行，M-1）；重置点已
+///    过期走递增退避（30s 起步翻倍至 15min 封顶，C-1，记忆源 = error 列残留旧 marker）。
 /// ② 无重置点的瞬态（1302/突发 429/连接错）且预算内 → 退避 sleep 后重投（耗预算）。
 /// ③ 其余 → failed。
 pub async fn handle_job_error(state: &AppState, job: &IngestJob, e: &AppError) {
     let job_id = job.id;
-    // 合理性钳制：run_at = 重置点+60s（越过边界）且距 now 不超过 5h30m+60s——zai 是
-    // 5h 窗，更远 = 报文/时区假设失效，弃用走退避分档；已过期重置点取 now+30s
-    // （下个 tick 捡起），避免贴边界连环撞。
-    if let Some(reset) = crate::services::llm_stream::parse_reset_point(&e.to_string()) {
+    // marker 解析先过限流类判定（M-1，2026-12-03 评审）：marker 形态「(resets at …)」
+    // 当前唯一产生方是 llm_stream::reset_marker（只挂 RateLimited），parse 本身是纯
+    // 文本反解——先验限流类钉死「未来某非限流错误文本天然含该形态」的误分派面。
+    let reset = if crate::services::ingest_queue::is_rate_limited_job_err(e) {
+        crate::services::llm_stream::parse_reset_point(&e.to_string())
+    } else {
+        None
+    };
+    if let Some(reset) = reset {
         const MAX_RESET_DELAY_SECS: i64 = 5 * 3600 + 31 * 60;
         let now = chrono::Utc::now();
-        let run_at = (reset + chrono::Duration::seconds(60))
-            .max(now + chrono::Duration::seconds(30));
-        if (run_at - now).num_seconds() <= MAX_RESET_DELAY_SECS {
+        let computed = reset + chrono::Duration::seconds(60);
+        if computed > now {
+            // 合理性钳制：重置点在未来且距 now 不超过 5h30m+60s——zai 是 5h 窗，更远 =
+            // 报文/时区假设失效，弃用 warn 后落退避分档（不 return，落 ②/③）。
+            if (computed - now).num_seconds() <= MAX_RESET_DELAY_SECS {
+                tracing::warn!(
+                    "job {} rate limited until {}——delayed，重试预算不动（1308 用量上限）",
+                    job_id,
+                    computed.to_rfc3339()
+                );
+                if let Err(err) = crate::services::ingest_queue::mark_job_delayed(
+                    state,
+                    job_id,
+                    computed,
+                    &e.to_string(),
+                )
+                .await
+                {
+                    // C-4（2026-12-03 评审）：吞错会让 job 留 running（Redis 无副本），
+                    // 只能等重启 recover——至少留痕可见。
+                    tracing::error!(
+                        "job {} mark_job_delayed 失败（留 running 待重启 recover）: {}",
+                        job_id,
+                        err
+                    );
+                }
+                return;
+            }
             tracing::warn!(
-                "job {} rate limited until {}——delayed，重试预算不动（1308 用量上限）",
+                "job {} reset point {} 超合理性上限(5h31m)——弃用，落退避分档",
                 job_id,
-                run_at.to_rfc3339()
+                computed.to_rfc3339()
             );
-            let _ = crate::services::ingest_queue::mark_job_delayed(state, job_id, run_at, &e.to_string())
-                .await;
+        } else {
+            // 过期臂：重置点已过去（陈旧报文/时钟偏斜/provider 上一窗残留）。固定 30s
+            // 在「报文恒过期」场景会形成 30s 节拍热循环（C-1，2026-12-03 评审：每圈一次
+            // 429 + job_delayed/job_retry 事件对 + 两行日志，可持续整个真实窗口）——
+            // 递增退避：上次延迟的记忆取 error 列残留旧 marker（重投不清 error 是有意
+            // 设计，见 requeue_due_delayed 注释），prev_run_at = 旧重置点+60s，
+            // delay = clamp(2×(now−prev_run_at), 30s, 15min)：30s→60s→…→15min 封顶。
+            let prev_run_at = job
+                .error
+                .as_deref()
+                .and_then(crate::services::llm_stream::parse_reset_point)
+                .map(|r| r + chrono::Duration::seconds(60))
+                .filter(|prev| *prev <= now);
+            let delay_secs = prev_run_at
+                .map(|prev| ((now - prev).num_seconds() * 2).clamp(30, 15 * 60))
+                .unwrap_or(30);
+            let run_at = now + chrono::Duration::seconds(delay_secs);
+            tracing::warn!(
+                "job {} 重置点 {} 已过期——delayed {}s 后重投（递增退避），重试预算不动（1308 用量上限）",
+                job_id,
+                reset.to_rfc3339(),
+                delay_secs
+            );
+            if let Err(err) = crate::services::ingest_queue::mark_job_delayed(
+                state,
+                job_id,
+                run_at,
+                &e.to_string(),
+            )
+            .await
+            {
+                tracing::error!(
+                    "job {} mark_job_delayed 失败（留 running 待重启 recover）: {}",
+                    job_id,
+                    err
+                );
+            }
             return;
         }
-        tracing::warn!(
-            "job {} reset point {} 超合理性上限(5h31m)——弃用，落退避分档",
-            job_id,
-            run_at.to_rfc3339()
-        );
     }
     let transient = crate::services::ingest_queue::is_transient_job_err(e);
     let under_budget = job.retry_count < job.max_retries;
