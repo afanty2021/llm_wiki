@@ -185,6 +185,8 @@ export interface IngestJob {
   created_at: string
   started_at: string | null
   finished_at: string | null
+  /** delayed 状态（1308 用量上限延迟重投）的到期时间(rfc3339)；其余状态 null。 */
+  run_at: string | null
 }
 
 /**

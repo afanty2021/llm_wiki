@@ -3010,7 +3010,7 @@ mod tests {
     #[tokio::test]
     async fn step1_chat_no_retry_on_other_errors() {
         // 非上下文类错误（限流）必须直接失败，不触发降档重试。
-        let provider = ScriptedProvider::new(vec![Err(LlmError::RateLimited)]);
+        let provider = ScriptedProvider::new(vec![Err(LlmError::RateLimited { reset_at: None })]);
         let err = step1_chat(&provider, 614, "sys", "prompt", "doc").await.unwrap_err();
         assert!(matches!(err, AppError::LlmApiError(_)));
         assert_eq!(provider.calls.lock().unwrap().len(), 1, "non-context error must not retry");
@@ -3471,7 +3471,7 @@ mod tests {
             body: "{\"error\":{\"message\":\"Invalid value for 'temperature'\"}}".into(),
         }));
         // 非 ApiError 变体（限流 / 超时 / 连接失败等）
-        assert!(!is_context_limit_error(&LlmError::RateLimited));
+        assert!(!is_context_limit_error(&LlmError::RateLimited { reset_at: None }));
         assert!(!is_context_limit_error(&LlmError::Timeout(120)));
         assert!(!is_context_limit_error(&LlmError::ConnectionFailed("reset by peer".into())));
     }

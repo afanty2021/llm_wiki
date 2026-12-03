@@ -13,6 +13,23 @@ fn clamp_worker_concurrency(n: usize) -> usize {
     n.clamp(1, 8)
 }
 
+/// 30s 周期扫描 delayed 到期 job 重投（1308 用量上限延迟重投的调度侧；
+/// token_cleanup 同款 spawn+循环模式）。delayed job 不占 Redis 队列、worker 不 sleep
+/// 空占消费者，到期由本 tick（或重启 recover_pending）捡起。
+pub fn spawn_delayed_requeue(state: AppState) {
+    tokio::spawn(async move {
+        tracing::info!("ingest delayed-requeue scheduler started (30s tick)");
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            match crate::services::ingest_queue::requeue_due_delayed(&state, chrono::Utc::now()).await {
+                Ok(n) if n > 0 => tracing::info!("requeue: {} delayed ingest job(s) 到期重投", n),
+                Ok(_) => {}
+                Err(e) => tracing::error!("requeue_due_delayed error: {}", e),
+            }
+        }
+    });
+}
+
 /// server 启动时调用一次：recover_pending 后 spawn N 个 worker_loop 竞争消费。
 pub fn spawn_worker(state: AppState) {
     tokio::spawn(async move {
@@ -132,26 +149,61 @@ async fn worker_loop(state: AppState) {
                 tracing::info!("job {} cancelled at checkpoint", job_id);
             }
             Err(e) => {
-                // 瞬态 & 额度内 → 退避后重投；否则 mark_failed
-                let transient = crate::services::ingest_queue::is_transient_job_err(&e);
-                let under_budget = job.retry_count < job.max_retries;
-                if transient && under_budget {
-                    // 限流与其余瞬态分档退避（ingest_queue::job_retry_delay：秒级三连对 429 必然再撞）
-                    let delay = crate::services::ingest_queue::job_retry_delay(&e, job.retry_count as u32);
-                    tracing::warn!(
-                        "job {} transient err (attempt {}/{}): {}——retry after backoff {:?}",
-                        job_id, job.retry_count, job.max_retries, e, delay
-                    );
-                    tokio::time::sleep(delay).await;
-                    let _ = crate::services::ingest_queue::mark_job_retry_pending(&state, job_id, &e.to_string())
-                        .await;
-                } else {
-                    tracing::error!("job {} failed: {}", job_id, e);
-                    let _ = crate::services::ingest_queue::mark_job_failed(&state, job_id, &e.to_string())
-                        .await;
-                }
+                handle_job_error(&state, &job, &e).await;
             }
         }
+    }
+}
+
+/// job 失败分派（自 worker_loop 抽出以便集成测试直调——不需要真 LLM/BRPOP）。
+/// 优先级：
+/// ① 带重置点的限流（1308）→ mark_job_delayed：不 sleep（消费者立即释放）、
+///    不入队（Redis 零占用）、**不耗重试预算**——marker 由 llm_stream::reset_marker
+///    写入 Display，经 step1 前缀 + warnings join 后仍在，parse_reset_point 反解。
+/// ② 无重置点的瞬态（1302/突发 429/连接错）且预算内 → 退避 sleep 后重投（耗预算）。
+/// ③ 其余 → failed。
+pub async fn handle_job_error(state: &AppState, job: &IngestJob, e: &AppError) {
+    let job_id = job.id;
+    // 合理性钳制：run_at = 重置点+60s（越过边界）且距 now 不超过 5h30m+60s——zai 是
+    // 5h 窗，更远 = 报文/时区假设失效，弃用走退避分档；已过期重置点取 now+30s
+    // （下个 tick 捡起），避免贴边界连环撞。
+    if let Some(reset) = crate::services::llm_stream::parse_reset_point(&e.to_string()) {
+        const MAX_RESET_DELAY_SECS: i64 = 5 * 3600 + 31 * 60;
+        let now = chrono::Utc::now();
+        let run_at = (reset + chrono::Duration::seconds(60))
+            .max(now + chrono::Duration::seconds(30));
+        if (run_at - now).num_seconds() <= MAX_RESET_DELAY_SECS {
+            tracing::warn!(
+                "job {} rate limited until {}——delayed，重试预算不动（1308 用量上限）",
+                job_id,
+                run_at.to_rfc3339()
+            );
+            let _ = crate::services::ingest_queue::mark_job_delayed(state, job_id, run_at, &e.to_string())
+                .await;
+            return;
+        }
+        tracing::warn!(
+            "job {} reset point {} 超合理性上限(5h31m)——弃用，落退避分档",
+            job_id,
+            run_at.to_rfc3339()
+        );
+    }
+    let transient = crate::services::ingest_queue::is_transient_job_err(e);
+    let under_budget = job.retry_count < job.max_retries;
+    if transient && under_budget {
+        // 限流与其余瞬态分档退避（ingest_queue::job_retry_delay：秒级三连对 429 必然再撞）
+        let delay = crate::services::ingest_queue::job_retry_delay(e, job.retry_count as u32);
+        tracing::warn!(
+            "job {} transient err (attempt {}/{}): {}——retry after backoff {:?}",
+            job_id, job.retry_count, job.max_retries, e, delay
+        );
+        tokio::time::sleep(delay).await;
+        let _ = crate::services::ingest_queue::mark_job_retry_pending(state, job_id, &e.to_string())
+            .await;
+    } else {
+        tracing::error!("job {} failed: {}", job_id, e);
+        let _ = crate::services::ingest_queue::mark_job_failed(state, job_id, &e.to_string())
+            .await;
     }
 }
 
@@ -162,10 +214,13 @@ async fn worker_loop(state: AppState) {
 /// failed/cancelled），唯一出路=直接改库（commits-review-20261012 Critical）。
 /// 本函数在消费者 spawn 前跑完（spawn_worker :21-36 顺序），重置与认领无竞态；
 /// 守卫不放宽到两态——那会重开并发双跑洞。
+/// delayed 善后（1308 延迟重投）：只捡 run_at 到期的回队，**未到期原地不动**——
+/// 重启不能把还没到重置点的 job 提前放行。放在 pending LPUSH 之后：requeue_due_delayed
+/// 自带 LPUSH，先翻后取会让上面的全量扫描把同一 job 双重入队。
 /// 【多进程边记档（复审 Minor）】全仓无单实例锁且 spawn_worker 先于 TcpListener::bind
 /// （main.rs :26/:35）——手滑起的第二实例会在 bind 失败死亡前跑本函数，把第一实例
 /// 在飞 job 重置+重投＝跨进程双跑。触发需运维错误，launchd 单 label 兜底，接受现状。
-async fn recover_pending(state: &AppState) -> Result<usize, AppError> {
+pub async fn recover_pending(state: &AppState) -> Result<usize, AppError> {
     let reset = sqlx::query("UPDATE ingest_jobs SET status='pending' WHERE status='running'")
         .execute(&state.db)
         .await?
@@ -179,21 +234,23 @@ async fn recover_pending(state: &AppState) -> Result<usize, AppError> {
     .fetch_all(&state.db)
     .await?;
 
-    if pending.is_empty() { return Ok(0); }
-
-    let mut redis = state.redis.get().await.map_err(AppError::from)?;
-    for id in &pending {
-        let _: i64 = redis::cmd("LPUSH")
-            .arg("ingest:queue")
-            .arg(id.to_string())
-            .query_async(&mut *redis)
-            .await
-            .unwrap_or_else(|e| {
-                tracing::error!("recover_pending LPUSH {}: {}", id, e);
-                0
-            });
+    if !pending.is_empty() {
+        let mut redis = state.redis.get().await.map_err(AppError::from)?;
+        for id in &pending {
+            let _: i64 = redis::cmd("LPUSH")
+                .arg("ingest:queue")
+                .arg(id.to_string())
+                .query_async(&mut *redis)
+                .await
+                .unwrap_or_else(|e| {
+                    tracing::error!("recover_pending LPUSH {}: {}", id, e);
+                    0
+                });
+        }
     }
-    Ok(pending.len())
+
+    let due = crate::services::ingest_queue::requeue_due_delayed(state, chrono::Utc::now()).await?;
+    Ok(pending.len() + due)
 }
 
 #[cfg(test)]

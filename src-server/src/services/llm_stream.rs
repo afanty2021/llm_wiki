@@ -42,8 +42,14 @@ pub enum TokenDelta {
 pub enum LlmError {
     #[error("Provider '{0}' not found or not supported")]
     ProviderNotFound(String),
-    #[error("Rate limited")]
-    RateLimited,
+    /// 429 限流。zai 1308（5 小时用量上限）的 body 带重置点（「限额将在 … 重置」），
+    /// 解析成功则写入 reset_at（UTC）；1302（速率限制）等无重置时间 → None。
+    /// Display 无重置点时与旧形态逐字节一致（"Rate limited"）——ingest_queue 的
+    /// 瞬态/限流判定以 "rate limit" 子串承重，不可改写。
+    #[error("Rate limited{}", .reset_at.as_ref().map(reset_marker).unwrap_or_default())]
+    RateLimited {
+        reset_at: Option<chrono::DateTime<chrono::Utc>>,
+    },
     #[error("Authentication failed")]
     AuthFailed,
     #[error("Connection failed: {0}")]
@@ -56,6 +62,45 @@ pub enum LlmError {
     InvalidSse(String),
     #[error("Stream ended unexpectedly")]
     StreamEnded,
+}
+
+/// 机器可读重置点标记（RateLimited Display 尾巴）。定长格式（秒精度 + Z 后缀 =
+/// 时间戳恰 20 字符），parse_reset_point 的对偶——worker 从错误文本反解重置点全靠
+/// 这段稳定形态；文本可经 step1 前缀 + warnings join 串联，子串查找不受影响。
+pub fn reset_marker(reset_at: &chrono::DateTime<chrono::Utc>) -> String {
+    format!(
+        " (resets at {})",
+        reset_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    )
+}
+
+const ZAI_RESET_PREFIX: &str = "限额将在 ";
+
+/// 从 429 响应体解析 zai 用量上限重置点。1308 实测报文（Hermes 日志 54 条，格式恒定）：
+/// `{"error":{"code":"1308","message":"已达到 5 小时的使用上限。您的限额将在 2026-12-03 16:35:27 重置。"}}`
+/// 报文时间为北京时间（zai-coding-cn 中国通道，无夏令时）→ 按固定 +08:00 解读转 UTC；
+/// 解析错了会自愈（重投早了再吃 429 拿新重置点，向真值收敛）。
+/// 解析失败（1302 无时间戳 / 截断 / 异体报文）一律 None，调用方优雅降级到退避分档。
+pub fn parse_rate_limit_reset(body: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    let idx = body.find(ZAI_RESET_PREFIX)?;
+    // 前缀后紧跟 ASCII 时间戳 "YYYY-MM-DD HH:MM:SS"（19 字节）；get 切片对多字节安全
+    let ts = body[idx + ZAI_RESET_PREFIX.len()..].get(..19)?;
+    let naive = chrono::NaiveDateTime::parse_from_str(ts, "%Y-%m-%d %H:%M:%S").ok()?;
+    let cst = chrono::FixedOffset::east_opt(8 * 3600)?;
+    naive
+        .and_local_timezone(cst)
+        .single()
+        .map(|dt| dt.with_timezone(&chrono::Utc))
+}
+
+/// reset_marker 的反解：从错误文本里提取重置点。两侧同文件放置保证编解码对称。
+pub fn parse_reset_point(msg: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    const MARK: &str = "resets at ";
+    let idx = msg.find(MARK)?;
+    let ts = msg[idx + MARK.len()..].get(..20)?;
+    chrono::DateTime::parse_from_rfc3339(ts)
+        .ok()
+        .map(|dt| dt.with_timezone(&chrono::Utc))
 }
 
 // ── Trait ──
@@ -215,7 +260,9 @@ impl StreamChatProvider for OpenAiProvider {
             return Err(LlmError::AuthFailed);
         }
         if status.as_u16() == 429 {
-            return Err(LlmError::RateLimited);
+            // 读 body：zai 1308 的重置点在此（旧实现直接丢弃 → ingest 5h 窗永久 failed）
+            let body = resp.text().await.unwrap_or_default();
+            return Err(LlmError::RateLimited { reset_at: parse_rate_limit_reset(&body) });
         }
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
@@ -383,7 +430,9 @@ impl StreamChatProvider for AnthropicProvider {
             return Err(LlmError::AuthFailed);
         }
         if status.as_u16() == 429 {
-            return Err(LlmError::RateLimited);
+            // 读 body：zai 1308 的重置点在此（旧实现直接丢弃 → ingest 5h 窗永久 failed）
+            let body = resp.text().await.unwrap_or_default();
+            return Err(LlmError::RateLimited { reset_at: parse_rate_limit_reset(&body) });
         }
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
@@ -632,5 +681,55 @@ mod tests {
         assert_eq!(deltas.len(), 2);
         assert!(matches!(deltas[0], TokenDelta::Usage { prompt_tokens: 0, completion_tokens: 0 }));
         assert!(matches!(deltas[1], TokenDelta::Done));
+    }
+
+    // ── 1308 用量上限：429 body 重置点解析 + marker 往返 ──
+
+    #[test]
+    fn parses_zai_1308_reset_point_from_body() {
+        // Hermes 日志 2026-12-02 实测报文（格式恒定）
+        let body = r#"{"error":{"code":"1308","message":"已达到 5 小时的使用上限。您的限额将在 2026-12-03 16:35:27 重置。"}}"#;
+        let reset = parse_rate_limit_reset(body).expect("1308 body 应解析出重置点");
+        // 北京时间 16:35:27 → UTC 08:35:27（+08:00 固定偏移）
+        assert_eq!(
+            reset.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "2026-12-03T08:35:27Z"
+        );
+    }
+
+    #[test]
+    fn body_without_reset_time_yields_none() {
+        // 1302 速率限制：报文不带重置时间
+        let body = r#"{"error":{"code":"1302","message":"您的账户已达到速率限制，请您控制请求频率"}}"#;
+        assert_eq!(parse_rate_limit_reset(body), None);
+        // 空体 / 截断 / 缺秒位
+        assert_eq!(parse_rate_limit_reset(""), None);
+        assert_eq!(parse_rate_limit_reset("您的限额将在 2026-12-03"), None);
+        assert_eq!(parse_rate_limit_reset("您的限额将在 2026-12-03 16:35"), None);
+    }
+
+    #[test]
+    fn reset_marker_roundtrip() {
+        let utc = chrono::DateTime::parse_from_rfc3339("2026-12-03T08:35:27Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let marker = reset_marker(&utc);
+        assert_eq!(marker, " (resets at 2026-12-03T08:35:27Z)");
+        // 经 step1 前缀 + all-failed join 串联后仍可反解出首个重置点
+        let joined = format!(
+            "all 2 source(s) failed: process raw/a.md: LLM API error: step1: Rate limited{}; \
+             process raw/b.md: LLM API error: step1: Rate limited{}",
+            marker, marker
+        );
+        assert_eq!(parse_reset_point(&joined), Some(utc));
+    }
+
+    #[test]
+    fn parse_reset_point_rejects_markerless_and_truncated_text() {
+        assert_eq!(parse_reset_point("step1: Rate limited"), None);
+        // marker 后时间戳被截断（不足 20 字节）
+        assert_eq!(parse_reset_point("step1: Rate limited (resets at 2026-12-03T08:35"), None);
+        // marker 后非 RFC3339
+        assert_eq!(parse_reset_point("step1: Rate limited (resets at 2026/12/03 08:35:27)"), None);
     }
 }

@@ -11,6 +11,10 @@ interface Props {
 const POLL_INTERVAL_MS = 2000
 // 轮询上限,防 worker 卡死导致前端死循环(150 次 × 2s = 5min)。
 const POLL_MAX = 150
+// delayed（1308 用量上限延迟重投）专用轮询：30s 一跳、12h 兜底上限，**不计入**
+// 5min 处理超时——延迟窗最长 5h+，按 2s×150 计会必然误报「摄取超时」。
+const DELAYED_POLL_INTERVAL_MS = 30_000
+const DELAYED_POLL_MAX = 1440 // 30s × 1440 = 12h
 // server ingest stage → 中文标签（spec 2026-08-29 §2 表示法变更）。旧枚举
 // parsing/generating 保留映射（部署切换期在飞旧 job 兼容）；未知值裸透传。
 const STAGE_LABELS: Record<string, string> = {
@@ -35,8 +39,8 @@ const isTerminalStatus = (status?: string | null) =>
  * 不复用桌面 ingest.ts(依赖本地绝对路径 + copy/preprocess),web 走上传→触发→轮询,
  * 服务器零改动。
  *
- * 卸载安全:轮询可能长达 5min,组件卸载(切换视图)时用 mountedRef 中断 run(),
- * 停止后续 fetch 并跳过 setState(防卸载后 setState 警告 + 无谓网络请求)。
+ * 卸载安全:轮询可能长达 5min(delayed 限流等待最长 12h),组件卸载(切换视图)时用
+ * mountedRef 中断 run(),停止后续 fetch 并跳过 setState(防卸载后 setState 警告 + 无谓网络请求)。
  */
 export function WebIngestPanel({ projectId, onDone }: Props) {
   const [files, setFiles] = useState<File[]>([])
@@ -79,18 +83,41 @@ export function WebIngestPanel({ projectId, onDone }: Props) {
       if (!alive()) return
       setStatus("处理中…")
       let job: IngestJob | undefined
-      // 终态判定统一走 isTerminalStatus(succeeded/succeeded_with_warnings/failed)。
-      for (let i = 0; i < POLL_MAX; i++) {
-        await new Promise((r) => setTimeout(r, POLL_INTERVAL_MS))
+      // 双计数轮询：处理态沿用 2s×150（worker 卡死守卫）；delayed 30s×1440（12h 兜底）。
+      // delayed→恢复处理时处理计数清零重算——重投 job 从头跑，旧计数不该背到新 run 上。
+      let processPolls = 0
+      let delayedPolls = 0
+      let wasDelayed = false
+      let timedOut: string | null = null
+      for (;;) {
+        await new Promise((r) => setTimeout(r, wasDelayed ? DELAYED_POLL_INTERVAL_MS : POLL_INTERVAL_MS))
         if (!alive()) return
         // getIngestJob 返回 IngestJob,id 字段为 .id(非 job_id)。
         job = await apiClient.getIngestJob(job_id)
         if (!alive()) return
+        // 终态判定统一走 isTerminalStatus(succeeded/succeeded_with_warnings/failed)。
         if (isTerminalStatus(job.status)) break
-        setStatus(`处理中… ${stageLabel(job.stage) ?? job.status}`)
+        if (job.status === "delayed") {
+          delayedPolls++
+          if (delayedPolls > DELAYED_POLL_MAX) {
+            timedOut = "限流等待超时(12h 未恢复)"
+            break
+          }
+          const resetTime = job.run_at ? new Date(job.run_at).toLocaleTimeString() : null
+          setStatus(`限流等待中${resetTime ? `，约 ${resetTime} 重置后自动重试` : "，将自动重试"}…`)
+        } else {
+          if (wasDelayed) processPolls = 0
+          processPolls++
+          if (processPolls > POLL_MAX) {
+            timedOut = "摄取超时(5min 无终态)"
+            break
+          }
+          setStatus(`处理中… ${stageLabel(job.stage) ?? job.status}`)
+        }
+        wasDelayed = job.status === "delayed"
       }
-      if (!job || !isTerminalStatus(job.status)) {
-        setError("摄取超时(5min 无终态)")
+      if (timedOut || !job) {
+        setError(timedOut ?? "摄取超时(5min 无终态)")
       } else if (job.status === "succeeded") {
         setStatus("完成")
         onDone?.(job)

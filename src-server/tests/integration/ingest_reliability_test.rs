@@ -374,3 +374,304 @@ async fn migration_017_idempotent_and_language_context_roundtrip() {
         .await
         .unwrap();
 }
+
+// ── 1308 用量上限延迟重投（021：delayed 状态 + run_at）──
+
+// 本组用例做全局扫描（requeue_due_delayed/recover 扫全表）与负向断言（「不回队」），
+// 并行同跑会在共享 live 库上互相污染（recover 的全量重投会把别组的 job 顺手 LPUSH、
+// 别组刚播的 due delayed 会被本组的到期扫描一并结算——生产语义正确，测试隔离伪影）。
+// 进程内串行锁：五用例互斥，各自面对干净现场。
+static DELAYED_TESTS_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// 精确清掉自己 job 的 enqueue 残渣（enqueue 恒 LPUSH；播种后翻 delayed 前不清，
+/// 「delayed 不在队」的负向断言会撞上自己 enqueue 时的队列项）。用 LREM 只动自己的
+/// id——DEL 整键会划伤同二进制并行测试的 .any() 正向断言。
+async fn lrem_job(state: &llm_wiki_server::AppState, job_id: uuid::Uuid) {
+    let mut redis = state.redis.get().await.unwrap();
+    let _: i64 = redis::cmd("LREM")
+        .arg("ingest:queue")
+        .arg(0)
+        .arg(job_id.to_string())
+        .query_async(&mut *redis)
+        .await
+        .unwrap();
+}
+
+/// 带重置点的限流错误 → delayed：retry_count 不动（延迟不耗预算）、run_at≈重置点+缓冲、
+/// Redis 不入队（消费者立即释放，等待靠 30s 调度 tick，不靠 worker sleep）。
+#[tokio::test]
+#[ignore = "requires PG + Redis"]
+async fn rate_limited_with_reset_point_goes_delayed_without_retry_budget() {
+    let _guard = DELAYED_TESTS_LOCK.lock().await;
+    let (_server, state, pid, token) = setup().await;
+    let claims = llm_wiki_server::utils::verify_token(
+        &format!("Bearer {}", token),
+        state.config.jwt_secret(),
+    )
+    .unwrap();
+    let uid: i32 = claims.sub.parse().unwrap();
+    let job_id = ingest_queue::enqueue(&state, pid, uid, vec!["raw/reset_probe.md".into()])
+        .await
+        .unwrap();
+    ingest_queue::mark_job_running(&state, job_id).await.unwrap();
+    // 预算耗尽（3/3）也不该挡住延迟重投——用户裁定：延迟不计入重试预算
+    sqlx::query("UPDATE ingest_jobs SET retry_count=3 WHERE id=$1")
+        .bind(job_id)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    lrem_job(&state, job_id).await; // 清 enqueue 残渣，让下面的负向断言承重
+    let job: ingest_queue::IngestJob =
+        sqlx::query_as("SELECT * FROM ingest_jobs WHERE id=$1")
+            .bind(job_id)
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+
+    // all-failed 承重形态：marker 经 step1 前缀 + join 后仍在
+    let reset = chrono::Utc::now() + chrono::Duration::hours(1);
+    let msg = format!(
+        "all 1 source(s) failed: process raw/reset_probe.md: LLM API error: step1: Rate limited (resets at {})",
+        reset.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    );
+    llm_wiki_server::services::ingest_worker::handle_job_error(
+        &state,
+        &job,
+        &llm_wiki_server::AppError::InternalError(msg),
+    )
+    .await;
+
+    let (status, rc, run_at): (String, i32, Option<chrono::DateTime<chrono::Utc>>) =
+        sqlx::query_as("SELECT status, retry_count, run_at FROM ingest_jobs WHERE id=$1")
+            .bind(job_id)
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+    assert_eq!(status, "delayed");
+    assert_eq!(rc, 3, "延迟重投不得消耗重试预算，got {}", rc);
+    let run_at = run_at.expect("delayed 必有 run_at");
+    assert!(run_at > chrono::Utc::now(), "run_at 应在未来，got {:?}", run_at);
+    assert!(
+        run_at <= reset + chrono::Duration::seconds(120),
+        "run_at 应 ≈ 重置点+缓冲，got {:?} vs reset {:?}",
+        run_at,
+        reset
+    );
+
+    // Redis 不入队（同 job 级断言，残渣容差照 LRANGE .any 口径）
+    let mut redis = state.redis.get().await.unwrap();
+    let members: Vec<String> = redis::cmd("LRANGE")
+        .arg("ingest:queue")
+        .arg(0)
+        .arg(-1)
+        .query_async(&mut *redis)
+        .await
+        .unwrap();
+    assert!(
+        !members.iter().any(|m| m == &job_id.to_string()),
+        "delayed job 不应回 Redis 队列"
+    );
+}
+
+/// 重置点超合理性上限（5h31m，zai 是 5h 窗）→ 弃用 marker，落回退避分档
+/// （预算内瞬态 → pending 重投），防时区/报文假设失效把 job 挂到遥远的未来。
+#[tokio::test]
+#[ignore = "requires PG + Redis"]
+async fn implausible_reset_point_falls_back_to_backoff_tiers() {
+    let _guard = DELAYED_TESTS_LOCK.lock().await;
+    let (_server, state, pid, token) = setup().await;
+    let claims = llm_wiki_server::utils::verify_token(
+        &format!("Bearer {}", token),
+        state.config.jwt_secret(),
+    )
+    .unwrap();
+    let uid: i32 = claims.sub.parse().unwrap();
+    let job_id = ingest_queue::enqueue(&state, pid, uid, vec!["raw/far_reset_probe.md".into()])
+        .await
+        .unwrap();
+    ingest_queue::mark_job_running(&state, job_id).await.unwrap();
+    let job: ingest_queue::IngestJob =
+        sqlx::query_as("SELECT * FROM ingest_jobs WHERE id=$1")
+            .bind(job_id)
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+
+    let far_reset = chrono::Utc::now() + chrono::Duration::hours(8);
+    let _ = job_id; // 本用例不断言队列（退避分档的 mark_job_retry_pending 会入队）
+    let msg = format!(
+        "all 1 source(s) failed: step1: Rate limited (resets at {})",
+        far_reset.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    );
+    llm_wiki_server::services::ingest_worker::handle_job_error(
+        &state,
+        &job,
+        &llm_wiki_server::AppError::InternalError(msg),
+    )
+    .await;
+
+    let (status, rc): (String, i32) =
+        sqlx::query_as("SELECT status, retry_count FROM ingest_jobs WHERE id=$1")
+            .bind(job_id)
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+    assert_eq!(status, "pending", "弃用 marker 后应走瞬态重投，got {}", status);
+    assert_eq!(rc, 1, "退避分档路径耗预算，got {}", rc);
+}
+
+/// requeue_due_delayed 只结算到期 delayed：到期→pending+LPUSH；未到期原地不动；
+/// 到期+cancel_requested→cancelled（等待期用户反悔）。now 注入（单 tick 确定性）。
+#[tokio::test]
+#[ignore = "requires PG + Redis"]
+async fn requeue_due_delayed_settles_only_due_jobs() {
+    let _guard = DELAYED_TESTS_LOCK.lock().await;
+    let (_server, state, pid, token) = setup().await;
+    let claims = llm_wiki_server::utils::verify_token(
+        &format!("Bearer {}", token),
+        state.config.jwt_secret(),
+    )
+    .unwrap();
+    let uid: i32 = claims.sub.parse().unwrap();
+    let mut ids = Vec::new();
+    for name in ["due_a", "future_b", "due_cancel_c"] {
+        let id = ingest_queue::enqueue(&state, pid, uid, vec![format!("raw/{}.md", name)])
+            .await
+            .unwrap();
+        ids.push(id);
+    }
+    let (a, b, c) = (ids[0], ids[1], ids[2]);
+    // A：到期；B：未到期（+1h）；C：到期 + cancel_requested
+    sqlx::query("UPDATE ingest_jobs SET status='delayed', run_at=$2 WHERE id=$1")
+        .bind(a)
+        .bind(chrono::Utc::now() - chrono::Duration::seconds(60))
+        .execute(&state.db).await.unwrap();
+    sqlx::query("UPDATE ingest_jobs SET status='delayed', run_at=$2 WHERE id=$1")
+        .bind(b)
+        .bind(chrono::Utc::now() + chrono::Duration::hours(1))
+        .execute(&state.db).await.unwrap();
+    sqlx::query("UPDATE ingest_jobs SET status='delayed', run_at=$2, cancel_requested=TRUE WHERE id=$1")
+        .bind(c)
+        .bind(chrono::Utc::now() - chrono::Duration::seconds(30))
+        .execute(&state.db).await.unwrap();
+    // 清三个 enqueue 残渣——此后队列里「有 A 无 B」才是 requeue_due_delayed 的真实行为
+    for id in [a, b, c] {
+        lrem_job(&state, id).await;
+    }
+
+    let requeued = ingest_queue::requeue_due_delayed(&state, chrono::Utc::now()).await.unwrap();
+    // 计数放宽 >=1：精确「恰好 1」在共享 live 库上本质脆弱（历史跑挂残留的 due
+    // delayed 会一并结算——那是调度器的正确行为）。「只结算到期」由 B（未到期不动）、
+    // C（到期+取消→cancelled）两个 job 级断言承重。
+    assert!(requeued >= 1, "A 应回投（C 走取消不计重投数），got {}", requeued);
+
+    let status_a: String = sqlx::query_scalar("SELECT status FROM ingest_jobs WHERE id=$1")
+        .bind(a).fetch_one(&state.db).await.unwrap();
+    assert_eq!(status_a, "pending");
+    let (status_b, run_at_b): (String, Option<chrono::DateTime<chrono::Utc>>) =
+        sqlx::query_as("SELECT status, run_at FROM ingest_jobs WHERE id=$1")
+            .bind(b).fetch_one(&state.db).await.unwrap();
+    assert_eq!(status_b, "delayed", "未到期 delayed 不得提前放行");
+    assert!(run_at_b.is_some(), "未到期 delayed 的 run_at 不得清");
+    let status_c: String = sqlx::query_scalar("SELECT status FROM ingest_jobs WHERE id=$1")
+        .bind(c).fetch_one(&state.db).await.unwrap();
+    assert_eq!(status_c, "cancelled", "等待期取消应在到期 tick 结算为 cancelled");
+
+    // A 回队
+    let mut redis = state.redis.get().await.unwrap();
+    let members: Vec<String> = redis::cmd("LRANGE")
+        .arg("ingest:queue")
+        .arg(0)
+        .arg(-1)
+        .query_async(&mut *redis)
+        .await
+        .unwrap();
+    assert!(members.iter().any(|m| m == &a.to_string()), "A 应回 ingest:queue");
+    assert!(!members.iter().any(|m| m == &b.to_string()), "B 不得回队");
+}
+
+/// 重启善后：recover_pending 捡到期 delayed 回队，未到期 delayed 原地不动
+/// （重启不能把还没到重置点的 job 提前放行），running 崩溃残留照旧重置重投。
+#[tokio::test]
+#[ignore = "requires PG + Redis"]
+async fn recover_pending_preserves_future_delayed_and_requeues_due() {
+    let _guard = DELAYED_TESTS_LOCK.lock().await;
+    let (_server, state, pid, token) = setup().await;
+    let claims = llm_wiki_server::utils::verify_token(
+        &format!("Bearer {}", token),
+        state.config.jwt_secret(),
+    )
+    .unwrap();
+    let uid: i32 = claims.sub.parse().unwrap();
+    let mut ids = Vec::new();
+    for name in ["rec_due", "rec_future", "rec_crash"] {
+        let id = ingest_queue::enqueue(&state, pid, uid, vec![format!("raw/{}.md", name)])
+            .await
+            .unwrap();
+        ids.push(id);
+    }
+    let (due, future, crash) = (ids[0], ids[1], ids[2]);
+    sqlx::query("UPDATE ingest_jobs SET status='delayed', run_at=$2 WHERE id=$1")
+        .bind(due)
+        .bind(chrono::Utc::now() - chrono::Duration::seconds(60))
+        .execute(&state.db).await.unwrap();
+    sqlx::query("UPDATE ingest_jobs SET status='delayed', run_at=$2 WHERE id=$1")
+        .bind(future)
+        .bind(chrono::Utc::now() + chrono::Duration::hours(1))
+        .execute(&state.db).await.unwrap();
+    // crash 残留：running（上次进程死在处理中）
+    sqlx::query("UPDATE ingest_jobs SET status='running' WHERE id=$1")
+        .bind(crash)
+        .execute(&state.db).await.unwrap();
+    // 清三个 enqueue 残渣——此后「due/crash 在队、future 不在队」才是 recover 的真实行为
+    for id in [due, future, crash] {
+        lrem_job(&state, id).await;
+    }
+
+    llm_wiki_server::services::ingest_worker::recover_pending(&state).await.unwrap();
+
+    let status_due: String = sqlx::query_scalar("SELECT status FROM ingest_jobs WHERE id=$1")
+        .bind(due).fetch_one(&state.db).await.unwrap();
+    assert_eq!(status_due, "pending", "到期 delayed 应回队");
+    let (status_future, run_at_future): (String, Option<chrono::DateTime<chrono::Utc>>) =
+        sqlx::query_as("SELECT status, run_at FROM ingest_jobs WHERE id=$1")
+            .bind(future).fetch_one(&state.db).await.unwrap();
+    assert_eq!(status_future, "delayed", "未到期 delayed 重启后须原地不动");
+    assert!(run_at_future.is_some(), "未到期 delayed 的 run_at 须保留");
+    let status_crash: String = sqlx::query_scalar("SELECT status FROM ingest_jobs WHERE id=$1")
+        .bind(crash).fetch_one(&state.db).await.unwrap();
+    assert_eq!(status_crash, "pending", "running 崩溃残留照旧重置");
+}
+
+/// delayed 手动重试：立即重投不等重置点，run_at 清 NULL，retry_count 重置 0。
+#[tokio::test]
+#[ignore = "requires PG + Redis"]
+async fn manual_retry_accepts_delayed_and_clears_run_at() {
+    let _guard = DELAYED_TESTS_LOCK.lock().await;
+    let (_server, state, pid, token) = setup().await;
+    let claims = llm_wiki_server::utils::verify_token(
+        &format!("Bearer {}", token),
+        state.config.jwt_secret(),
+    )
+    .unwrap();
+    let uid: i32 = claims.sub.parse().unwrap();
+    let job_id = ingest_queue::enqueue(&state, pid, uid, vec!["raw/manual_delayed.md".into()])
+        .await
+        .unwrap();
+    sqlx::query("UPDATE ingest_jobs SET status='delayed', run_at=$2, retry_count=3 WHERE id=$1")
+        .bind(job_id)
+        .bind(chrono::Utc::now() + chrono::Duration::hours(2))
+        .execute(&state.db).await.unwrap();
+
+    ingest_queue::manual_retry(&state, job_id).await.unwrap();
+
+    let (status, rc, run_at): (String, i32, Option<chrono::DateTime<chrono::Utc>>) =
+        sqlx::query_as("SELECT status, retry_count, run_at FROM ingest_jobs WHERE id=$1")
+            .bind(job_id)
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+    assert_eq!(status, "pending");
+    assert_eq!(rc, 0);
+    assert!(run_at.is_none(), "手动重试须清 run_at");
+}

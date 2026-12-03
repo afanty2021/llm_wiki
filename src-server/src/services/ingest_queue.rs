@@ -16,8 +16,15 @@ pub fn next_status(current: &str, trigger: &str) -> Option<&'static str> {
         ("running", "cancel") => Some("cancelled"),
         ("running", "transient_retry") => Some("pending"),
         ("running", "fail") => Some("failed"),
+        // 1308 用量上限延迟重投：worker 命中带重置点的限流 → delayed（不耗重试预算）；
+        // 到期由 30s 调度 tick（requeue_due_delayed）或重启 recover_pending 捡起。
+        // delayed 不在 Redis 队列里 → 直接 claim 永不发生（非法转移走 _ => None）。
+        ("running", "delay") => Some("delayed"),
+        ("delayed", "delay_elapsed") => Some("pending"),
+        ("delayed", "cancel") => Some("cancelled"), // 等待期 cancel_requested，到期 tick 结算
         ("failed", "manual_retry") => Some("pending"),
         ("cancelled", "manual_retry") => Some("pending"),
+        ("delayed", "manual_retry") => Some("pending"),
         _ => None,
     }
 }
@@ -66,9 +73,10 @@ pub fn is_rate_limited_job_err(e: &AppError) -> bool {
 /// （ingest-concurrency spec §7，r1 G-1）时沿用了这组秒级退避，但限流的恢复窗是
 /// 分钟级（zai 1302 速率限制 / 并发突发 429），秒级三连重试必然全数再撞——
 /// 2026-12-02 clip ecbf2309 实证：8 秒内四次全拒后永久 failed，而教师端 clip 时
-/// 已收到「收藏成功」。5h 用量上限（1308）仍救不了（429 映射为无 body 的
-/// RateLimited，分不出重置点），那类照旧 failed、人工重提。默认单消费者，退避
-/// 期间队列阻塞（每 job 最长 7.5 分钟）——限流期间后续 job 同样会撞，接受。
+/// 已收到「收藏成功」。5h 用量上限（1308）不进本分档：错误文本带机器可读重置点
+/// （llm_stream 429 body 解析 → reset_marker），worker 走 mark_job_delayed 延迟重投、
+/// 不耗预算；本分档兜底无重置点的 1302/突发 429。默认单消费者，退避期间队列阻塞
+/// （每 job 最长 7.5 分钟）——限流期间后续 job 同样会撞，接受。
 pub fn job_retry_delay(e: &AppError, attempt: u32) -> std::time::Duration {
     const RATE_LIMIT_SECS: [u64; 3] = [30, 120, 300];
     if is_rate_limited_job_err(e) {
@@ -95,6 +103,9 @@ pub struct IngestJob {
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub started_at: Option<chrono::DateTime<chrono::Utc>>,
     pub finished_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// delayed 状态的到期时间（1308 用量上限重置点 + 缓冲）；其余状态 NULL。
+    /// 021 迁移引入——先迁移后起新二进制（旧代码 SELECT * 对多余列无感）。
+    pub run_at: Option<chrono::DateTime<chrono::Utc>>,
     pub retry_count: i32,
     pub max_retries: i32,
     pub cancel_requested: bool,
@@ -150,6 +161,8 @@ pub struct JobResponse {
     pub created_at: String,
     pub started_at: Option<String>,
     pub finished_at: Option<String>,
+    /// delayed 状态的到期时间（rfc3339）；其余状态 null。前端据此显示重置时刻。
+    pub run_at: Option<String>,
     pub retry_count: i32,
     pub cancel_requested: bool,
     pub item_states: serde_json::Value,
@@ -169,6 +182,7 @@ fn job_to_response(job: IngestJob) -> JobResponse {
         created_at: job.created_at.to_rfc3339(),
         started_at: job.started_at.map(|t| t.to_rfc3339()),
         finished_at: job.finished_at.map(|t| t.to_rfc3339()),
+        run_at: job.run_at.map(|t| t.to_rfc3339()),
         retry_count: job.retry_count,
         cancel_requested: job.cancel_requested,
         item_states: job.item_states,
@@ -386,17 +400,82 @@ pub async fn mark_job_retry_pending(state: &AppState, job_id: Uuid, error: &str)
     Ok(())
 }
 
-/// 手动重试（endpoint 调）：校验 status∈{failed,cancelled}，retry_count **重置 0**（重新发放自动重试额度），重投。
-/// 清 finished_at/progress/stage/error——failed/cancelled job 的 finished_at 已设、progress 多为 100，须一并清。
+// ── 1308 用量上限延迟重投（delayed 状态，021 迁移）──
+
+/// worker 命中带重置点的限流错误（1308）时调用：status→delayed，run_at=重置点+缓冲。
+/// **不动 retry_count**——延迟重投不耗重试预算（5h 窗耗尽不是 job 自身的错；预算
+/// 耗尽把它打成 failed 只会制造人工重提负担，2026-12-02 实证）。条件守卫
+/// status='running' 与 mark_job_running 同款：陈旧/竞态副本降级为 0 行 no-op。
+pub async fn mark_job_delayed(
+    state: &AppState,
+    job_id: Uuid,
+    run_at: chrono::DateTime<chrono::Utc>,
+    error: &str,
+) -> Result<u64, AppError> {
+    let affected = sqlx::query(
+        "UPDATE ingest_jobs SET status='delayed', run_at=$2, error=$3 WHERE id=$1 AND status='running'",
+    )
+    .bind(job_id).bind(run_at).bind(error)
+    .execute(&state.db).await?
+    .rows_affected();
+    if affected > 0 {
+        emit_job_event(state, job_id, "job_delayed", serde_json::json!({ "run_at": run_at.to_rfc3339() }));
+    }
+    Ok(affected)
+}
+
+/// 30s 调度 tick / recover_pending 共用：扫 run_at 到期的 delayed job 结算。
+/// cancel_requested 已置的（等待期用户反悔）直接终态；其余回 pending、清 run_at、
+/// LPUSH 重投（UPDATE→LPUSH 次序与 mark_job_retry_pending 一致，LPUSH 失败由重启
+/// recover 兜底）。未到期 delayed 原地不动。返回重投数（不含取消）。
+pub async fn requeue_due_delayed(
+    state: &AppState,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<usize, AppError> {
+    let due: Vec<(Uuid, bool)> = sqlx::query_as(
+        "SELECT id, cancel_requested FROM ingest_jobs WHERE status='delayed' AND run_at <= $1",
+    )
+    .bind(now)
+    .fetch_all(&state.db)
+    .await?;
+    let mut requeued = 0;
+    for (id, cancel_requested) in due {
+        if cancel_requested {
+            mark_job_cancelled(state, id).await?;
+            continue;
+        }
+        // 条件守卫：并发改走（manual_retry/下个 tick 叠副本）降级为 no-op
+        let affected = sqlx::query(
+            "UPDATE ingest_jobs SET status='pending', run_at=NULL WHERE id=$1 AND status='delayed'",
+        )
+        .bind(id)
+        .execute(&state.db).await?
+        .rows_affected();
+        if affected == 0 {
+            continue;
+        }
+        emit_job_event(state, id, "job_retry", serde_json::json!({}));
+        if let Ok(mut redis) = state.redis.get().await {
+            let _: i64 = redis::cmd("LPUSH").arg("ingest:queue").arg(id.to_string())
+                .query_async(&mut *redis).await.unwrap_or(0);
+        }
+        requeued += 1;
+    }
+    Ok(requeued)
+}
+
+/// 手动重试（endpoint 调）：校验 status∈{failed,cancelled,delayed}，retry_count **重置 0**（重新发放自动重试额度），重投。
+/// 清 finished_at/progress/stage/error/run_at——failed/cancelled job 的 finished_at 已设、
+/// progress 多为 100，delayed 的 run_at 已设，须一并清（delayed 手动救 = 立即重投不等重置点）。
 pub async fn manual_retry(state: &AppState, job_id: Uuid) -> Result<(), AppError> {
     let affected = sqlx::query(
         "UPDATE ingest_jobs
-         SET status='pending', retry_count=0, error=NULL, cancel_requested=FALSE,
+         SET status='pending', retry_count=0, error=NULL, cancel_requested=FALSE, run_at=NULL,
              finished_at=NULL, progress=0, stage=NULL
-         WHERE id=$1 AND status IN ('failed','cancelled')",
+         WHERE id=$1 AND status IN ('failed','cancelled','delayed')",
     ).bind(job_id).execute(&state.db).await?.rows_affected();
     if affected == 0 {
-        return Err(AppError::BadRequest("job not in failed/cancelled state".into()));
+        return Err(AppError::BadRequest("job not in failed/cancelled/delayed state".into()));
     }
     emit_job_event(state, job_id, "job_retry", serde_json::json!({}));
     if let Ok(mut redis) = state.redis.get().await {
@@ -451,6 +530,11 @@ mod tests {
         assert_eq!(next_status("running", "fail"), Some("failed"));
         assert_eq!(next_status("failed", "manual_retry"), Some("pending"));
         assert_eq!(next_status("cancelled", "manual_retry"), Some("pending"));
+        // 1308 延迟重投三臂
+        assert_eq!(next_status("running", "delay"), Some("delayed"));
+        assert_eq!(next_status("delayed", "delay_elapsed"), Some("pending"));
+        assert_eq!(next_status("delayed", "cancel"), Some("cancelled"));
+        assert_eq!(next_status("delayed", "manual_retry"), Some("pending"));
     }
 
     #[test]
@@ -458,6 +542,8 @@ mod tests {
         assert_eq!(next_status("succeeded", "claim"), None);
         assert_eq!(next_status("pending", "cancel"), None); // 未运行不可取消
         assert_eq!(next_status("failed", "transient_retry"), None); // 失败只走手动 retry
+        assert_eq!(next_status("delayed", "claim"), None); // delayed 不在 Redis 队列，无 claim
+        assert_eq!(next_status("delayed", "transient_retry"), None); // delayed 重投走 tick，不耗预算
     }
 
     #[test]
