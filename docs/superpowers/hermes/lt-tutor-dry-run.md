@@ -1,5 +1,7 @@
 # lt-tutor · teacher-tutor SKILL dry-run 手册
 
+> 位置说明（2026-12-05）：本手册已从技能目录 `lt-tutor/` 移到上一级——它不是技能运行副本的一部分，留在技能目录里会让「cp 前先 `diff -rq` 仓源 ↔ live」恒有一行差异。
+
 **目的**：在 Hermes 接线（Task 12 部署 `~/.hermes/profiles/lt-tutor/skills/teacher-tutor/SKILL.md`）之后、真实推广之前，人工验证 SKILL.md 的编排话术命中。
 
 **方法**：操作者以测试教师账号按脚本顺序在企微发消息，观察助手实际发出的**工具调用**（名称/参数）与**回复话术**。工具返回二选一：①连 dev 环境用真实返回（形状与本文 mock 一致；字段源：src-server `training.rs` 响应结构 + mcp-server `training.ts` 工具定义）；②mock 模式下由操作者把本文 mock 值作为工具返回注入。逐条核对每个脚本末尾的清单——任何一条不过即记为偏差，回改 SKILL.md 后重跑该脚本。

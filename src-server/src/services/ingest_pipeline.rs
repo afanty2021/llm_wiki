@@ -2176,7 +2176,7 @@ async fn process_source_path(
         cached
     } else {
         // context_budget 从 team provider 的 context_size 推导，适配不同模型
-        // (如 Qwen3.6-35B-A3B 可能非 128k)；无 provider 配置时回退 128k（与原
+        // (如 Qwen4-35B-A3B 可能非 128k)；无 provider 配置时回退 128k（与原
         // 硬编码一致，不引入回归）；.max(8000) 保留下限防止 context_size<8000 下溢。
         let context_size = crate::services::llm::get_llm_config(&state.db, project_id)
             .await

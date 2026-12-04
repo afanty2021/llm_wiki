@@ -18,5 +18,5 @@ CFU HTML 双文件机制替换为 worksheet 学生卷 + 聊天教师指南。
 Apache-2.0 许可证全文见 LICENSES/Apache-2.0.txt。上述文件随本仓（GPL-3.0）一并分发适用
 Apache-2.0 → GPLv3 单向兼容；原始版本见 https://github.com/anthropics/k12-teacher-skills
 
-目录内其余文件（SKILL.md 主体、其余 references/、dry-run.md、worksheet-lesson-notes.md）
+目录内其余文件（SKILL.md 主体、其余 references/、worksheet-lesson-notes.md）
 为本仓原有内容，不属第三方改编件。

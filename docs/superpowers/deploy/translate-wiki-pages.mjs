@@ -200,7 +200,8 @@ async function putPageIfMatch(path, body, ifMatch) {
 /** 模型偏好序（内存实测 2026-08-21：6bit 27B 装不下（metal 42GB 上限，他模型已 committed ~20GB），
  *  4bit 均可载入；35B-A3B 为 MoE（激活 3B）串行吞吐最佳）。--model 显式指定则直接用。 */
 const MODEL_PREFERENCE = [
-  "Qwen3.6-35B-A3B-4bit", // MoE，串行 600 页吞吐优先
+  "Qwen4-35B-A3B-4bit", // 2026-12-04 起 omlx 本地换型；MoE，串行 600 页吞吐优先
+  "Qwen3.6-35B-A3B-4bit",
   "Qwen3.8-27B-4bit",
   "Qwen3.6-27B-4bit",
 ];

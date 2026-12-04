@@ -30,11 +30,12 @@ import { materializeRealContent } from "@/test-helpers/real-content"
 
 // ── Provider / model configuration ──────────────────────────────────────────
 const LLM_PROVIDER = (process.env.LLM_PROVIDER ?? "ollama") as "ollama" | "minimax"
-// Local llama.cpp server (OpenAI-compatible). Default port 8080; launch with
-// `--jinja` so chat_template_kwargs.enable_thinking=false actually disables
-// Qwen3 thinking. Works via the `ollama` provider (same /v1/chat/completions
-// endpoint shape).
-const OLLAMA_URL = process.env.OLLAMA_URL ?? "http://192.168.1.50:8080"
+// Local omlx server (OpenAI-compatible). The default matches the base_url of the
+// local provider row in src-server's llm_providers (`http://127.0.0.1:8001`; the
+// former 192.168.1.50:8080 box is gone) — set OLLAMA_URL when running elsewhere.
+// Works via the `ollama` provider (same /v1/chat/completions endpoint shape);
+// Qwen4's default thinking block is disabled by the model-side chat template.
+const OLLAMA_URL = process.env.OLLAMA_URL ?? "http://127.0.0.1:8001"
 const OLLAMA_MODEL = process.env.OLLAMA_MODEL ?? "Qwen4-35B-A3B-4bit"
 const MINIMAX_API_KEY = process.env.MINIMAX_API_KEY ?? ""
 const MINIMAX_MODEL = process.env.MINIMAX_MODEL ?? "MiniMax-M2.7-highspeed"

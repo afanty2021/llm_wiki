@@ -22,7 +22,7 @@ import { useActivityStore } from "@/stores/activity-store"
 import { sweepScenarios } from "@/test-helpers/scenarios/sweep-scenarios"
 
 const LLM_PROVIDER = (process.env.LLM_PROVIDER ?? "ollama") as "ollama" | "minimax"
-const OLLAMA_URL = process.env.OLLAMA_URL ?? "http://192.168.1.50:8080"
+const OLLAMA_URL = process.env.OLLAMA_URL ?? "http://127.0.0.1:8001"
 const OLLAMA_MODEL = process.env.OLLAMA_MODEL ?? "Qwen4-35B-A3B-4bit"
 const MINIMAX_API_KEY = process.env.MINIMAX_API_KEY ?? ""
 const MINIMAX_MODEL = process.env.MINIMAX_MODEL ?? "MiniMax-M2.7-highspeed"

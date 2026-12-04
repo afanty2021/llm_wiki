@@ -184,6 +184,7 @@ async function deletePage(path, ifMatch) {
 
 // ── omlx LLM 客户端（中文标题 → 英文短语；同翻译脚本模式） ──
 const MODEL_PREFERENCE = [
+  "Qwen4-35B-A3B-4bit",
   "Qwen3.6-35B-A3B-4bit",
   "Qwen3.8-27B-4bit",
   "Qwen3.6-27B-4bit",
