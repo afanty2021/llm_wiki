@@ -35,7 +35,7 @@ const LLM_PROVIDER = (process.env.LLM_PROVIDER ?? "ollama") as "ollama" | "minim
 // Qwen3 thinking. Works via the `ollama` provider (same /v1/chat/completions
 // endpoint shape).
 const OLLAMA_URL = process.env.OLLAMA_URL ?? "http://192.168.1.50:8080"
-const OLLAMA_MODEL = process.env.OLLAMA_MODEL ?? "Qwen3.6-35B-A3B-UD-Q4_K_M.gguf"
+const OLLAMA_MODEL = process.env.OLLAMA_MODEL ?? "Qwen4-35B-A3B-4bit"
 const MINIMAX_API_KEY = process.env.MINIMAX_API_KEY ?? ""
 const MINIMAX_MODEL = process.env.MINIMAX_MODEL ?? "MiniMax-M2.7-highspeed"
 const MINIMAX_ENDPOINT = process.env.MINIMAX_ENDPOINT ?? "https://api.minimaxi.com/v1"
