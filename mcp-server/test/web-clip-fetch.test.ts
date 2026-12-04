@@ -671,7 +671,8 @@ function fakeIo(o: {
   now?: string
   projectId?: string
   html?: string
-  /** manual 用例注墙：来源闸探针（fetchHtml）抛 ssrf_blocked = 取回路径提不了 → 放行手工正文。 */
+  /** manual 用例注墙：来源闸探针（fetchHtml）抛 empty_content = 取回路径提不了正文 → 放行手工正文
+   *  （真实验证码墙就是这个码；ssrf_blocked 等策略/基础设施码自 2026-12-05 起拒收，见 orchestrate 测试）。 */
   wall?: boolean
 }): { io: WebClipIo; calls: FakeCall[] } {
   const calls: FakeCall[] = []
@@ -682,7 +683,7 @@ function fakeIo(o: {
     projectId: o.projectId ?? "7",
     fetchHtml: async (url: string): Promise<FetchGuardResult> => {
       record("fetchHtml", url)
-      if (o.wall === true) throw new WebClipError("ssrf_blocked", "fixture wall")
+      if (o.wall === true) throw new WebClipError("empty_content", "fixture wall")
       return {
         bytes: bytes(o.html ?? clipHtml("初中英语教师如何维持口语水平")),
         contentType: "text/html; charset=utf-8",
@@ -1009,6 +1010,45 @@ test("createIngestJob·POST /projects/:id/ingest {source_paths} → {job_id}（�
     fetchImpl: recordingFetch(() => json({ status: "pending" }, 201)).fetchImpl,
   })
   await assert.rejects(() => malformed.createIngestJob(["x"]), /createIngestJob job_id: expected non-empty string/)
+})
+
+test("listClipsDir·GET /files/:id/list?dir=sources/clips 吃**顶层数组**（对照 src-server files.rs list_files）→ 普通文件名；目录项过滤；非数组拒；401 带 status 上抛（2026-12-05 C-1 回归钉）", async () => {
+  // 服务端形状 = Json(Vec<FileEntry>)：顶层 JSON 数组。2026-12-05 评审 C-1：这个方法曾走
+  // requestObject（requireObject 对数组抛 expected JSON object），生产上恒抛后被编排层降级吞掉，
+  // hash 判重从未生效——编排测试全注入 fake ClipApiLike，只有这条 client 级测试照得到。
+  const { fetchImpl, requests } = recordingFetch(() =>
+    json([
+      { name: "sources", path: "sources", is_dir: true, size: 0, modified: 0 },
+      { name: "a-73977863.md", path: "sources/clips/a-73977863.md", is_dir: false, size: 10, modified: 1701336540 },
+      { name: "封面.png", path: "sources/clips/封面.png", is_dir: false, size: 3, modified: 0 },
+      { path: "sources/clips/缺名字.md", is_dir: false, size: 1, modified: 0 },
+      null,
+      "stray",
+    ]),
+  )
+  const client = new LlmWikiApiClient({ fetchImpl })
+  assert.deepEqual(
+    await client.listClipsDir("614"),
+    ["a-73977863.md", "封面.png"],
+    "只留 is_dir === false 且 name 为字符串的条目名（后缀过滤是编排层的事）",
+  )
+  assert.equal(requests[0]?.method, "GET")
+  assert.equal(requests[0]?.url, "http://127.0.0.1:19828/api/v1/files/614/list?dir=sources%2Fclips", "目录参数必须是 sources/clips")
+
+  // 缺省 projectId = current
+  const byDefault = recordingFetch(() => json([]))
+  assert.deepEqual(await new LlmWikiApiClient({ fetchImpl: byDefault.fetchImpl }).listClipsDir(), [])
+  assert.equal(byDefault.requests[0]?.url, "http://127.0.0.1:19828/api/v1/files/current/list?dir=sources%2Fclips")
+
+  // 对象形状（非数组）拒——不得静默当空列表
+  const objectShaped = new LlmWikiApiClient({ fetchImpl: recordingFetch(() => json({ files: [] })).fetchImpl })
+  await assert.rejects(() => objectShaped.listClipsDir("614"), /expected JSON array \(files list\)/)
+
+  // 401 带 status 原样上抛（编排层据此交给 callWithAccess 整轮重试，不得包装成业务拒收）
+  const unauthorized = new LlmWikiApiClient({
+    fetchImpl: recordingFetch(() => json({ error: { message: "Unauthorized" } }, 401)).fetchImpl,
+  })
+  await assert.rejects(() => unauthorized.listClipsDir("614"), (err: unknown) => err instanceof ApiHttpError && err.status === 401)
 })
 
 // ── orchestrateManualClip（手工正文直入；2026-11-29 评审残留根治 A 案）────────

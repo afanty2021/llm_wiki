@@ -24,7 +24,7 @@ import { JSDOM } from "jsdom"
 import { Agent, request as undiciRequest } from "undici"
 import TurndownService from "turndown"
 
-import { LlmWikiApiClient } from "./api-client.js"
+import { ApiHttpError, LlmWikiApiClient } from "./api-client.js"
 
 /** 所有 web-clip 错误统一出口：code 机器可读（invalid_url / undecodable / ...），message 默认 = code。 */
 export class WebClipError extends Error {
@@ -993,6 +993,27 @@ export const WEIXIN_MIN_BODY_CHARS = 200
 export const MANUAL_NON_WEIXIN_MIN_BODY_CHARS = 500
 
 /**
+ * 手工直入来源闸探针的取回总预算（2026-12-05 评审 M-3）：探针只回答「这个链接能不能自动
+ * 提取」，不该让手工通道吃满自动通道的 60s 总预算——超预算即 fetch_failed，按来源闸口径拒收。
+ * 由 handler 装配层经 WebClipIo.probeHtml 注入；未注入时探针复用 fetchHtml 的常规预算。
+ */
+export const MANUAL_PROBE_BUDGET_MS = 20000
+
+/**
+ * 来源闸放行码白名单（2026-12-05 评审 I-2 收窄）：只有「取回成功但这个页面提不出正文」的
+ * 内容级失败才是手工通道的设计用途。其余码一律原样上抛——
+ * - 基础设施级（dns_failed / fetch_failed）：取回层故障时若仍放行，闸门会对所有 URL 全开；
+ * - 策略级（ssrf_blocked / redirect_downgrade / too_many_redirects / bad_scheme / invalid_url）：
+ *   守卫拒绝不得经手工通道绕行（同 SKILL「守卫文案不要绕行」）。
+ */
+const MANUAL_PROBE_PASS_CODES: ReadonlySet<string> = new Set([
+  "empty_content",
+  "undecodable",
+  "too_large",
+  "bad_content_type",
+])
+
+/**
  * 计数前剥除的不可见字符（首轮评审 R1：修前 300 个零宽空格即可过阈值，落一个检索不到东西
  * 的页却回「已收藏」）。Unicode「其它」类（Cc 控制 / Cf 格式——零宽空格、软连字符、双向
  * 控制等 / Co 私用 / Cs 代理 / Cn 未分配），加不属该类的空壳字符：谚文填充符（含
@@ -1089,6 +1110,8 @@ export interface WebClipIo {
   /** 目标项目（"current"|uuid|数值 id——src-server 形态下为 TRAINING__PROJECT_ID 数值串）。 */
   projectId: string
   fetchHtml(url: string): Promise<FetchGuardResult>
+  /** 手工直入来源闸探针专用取回（可给独立短预算）；缺省回落 fetchHtml。 */
+  probeHtml?(url: string): Promise<FetchGuardResult>
   api: ClipApiLike
   /** 当前时刻 ISO（新建收藏的 clipped_at；测试注入固定值）。 */
   now(): string
@@ -1145,41 +1168,107 @@ function frontmatterValue(md: string, key: string): string | undefined {
  * hash 判重（2026-12-04 企微编造入库事故根治①）：路径判重键 = `clips/<标题slug>-<hash8>.md`
  * 含标题 slug——同 URL 换标题（模型编造标题/历史 slug 演进）即整体绕过（12-04 实锤：编造件
  * 与 11-30 真实件同 urlhash8 并存）。这里按 `-<urlhash8>.md` 后缀扫 sources/clips/ 目录找
- * 同 URL 旧藏。**best-effort**：列表端点失败 → undefined 退回纯路径判重（主链不得因判重
- * 辅助而断；fetchable 闸仍在前面兜编造面）。返回既有文件名（排除本次同名路径）。
+ * 同 URL 旧藏，返回全部候选。排除本次同名路径（自名不是旧藏：401 整轮重试时源文件已写、
+ * 页未建，2026-12-05 评审 I-4）。
+ *
+ * 列表失败的处置（2026-12-05 评审 I-3）：**自动通道**记日志后降级纯路径判重（主链不得因
+ * 判重辅助而断；fetchable 闸仍在前面兜编造面）；**手工通道** fail-closed 抛
+ * `dedupe_unavailable`——手工通道里判重辅助失败仍继续写等于防线全撤。401 原样上抛，交给
+ * handler 的 callWithAccess 整轮重试（别把令牌过期包装成业务拒收）。
  */
-async function findSameUrlClip(eff: WebClipIo, fileName: string, normalized: string): Promise<string | undefined> {
+async function listSameUrlClips(
+  eff: WebClipIo,
+  fileName: string,
+  normalized: string,
+  clipMode: ClipMode | undefined,
+): Promise<string[] | undefined> {
   const suffix = `-${urlHash8(normalized)}.md`
   let names: string[]
   try {
     names = await eff.api.listClipsDir(eff.projectId)
-  } catch {
+  } catch (err) {
+    if (err instanceof ApiHttpError && err.status === 401) throw err
+    const kind = err instanceof ApiHttpError
+      ? `HTTP ${err.status}`
+      : err instanceof Error
+        ? err.constructor.name
+        : "Error"
+    const detail = err instanceof Error ? err.message : String(err)
+    console.error(
+      `[web-clip] clips dir list failed (${kind}: ${detail}); hash dedupe unavailable (clip_mode=${clipMode ?? "fetched"}) (${normalized})`,
+    )
+    if (clipMode === "manual") {
+      throw new WebClipError("dedupe_unavailable", `dedupe_unavailable: cannot list prior clips for ${normalized}`)
+    }
     return undefined
   }
-  return names.find((name) => name.endsWith(suffix) && name !== fileName)
+  return names.filter((name) => name.endsWith(suffix) && name !== fileName)
 }
 
 /**
- * 同 URL 旧藏命中（hash 判重）的 already 回执：不产生任何新写入，字段取既有页
- * frontmatter（title 缺落回落文件名 slug；prev 缺落由回执层降级「此前」），恒入队
- * 口径（I6）对既有件补一次整理（ingested_files 按路径+内容哈希短路 = 近零成本 no-op）。
+ * 同 URL 旧藏命中（hash 判重）：候选里取 `clipped_at` 最早、且 `source_url` 对得上的一件
+ * （多候选按字节序取第一个没有意义；source_url 不符 = hash8 碰撞或历史件，不算旧藏——
+ * 2026-12-05 评审 M-2 / M-12）。页缺失的候选也不算旧藏：无法核实出处（可能是清理残根），
+ * 回 null 走正常创建。命中后不产生新路径：
+ * - 手工通道：零写入（手工正文不得覆盖既有页，评审 I-1），只按恒入队口径（I6）补一次整理；
+ * - 自动通道：新抓取正文与既有页不同时就地更新既有件（标题/收藏人/时刻沿用既有页）——
+ *   作者改标题后同 URL 重收不再丢新正文（评审 M-1）。
+ * 恒入队对既有件 = ingested_files 按路径+内容哈希短路，内容未变时近零成本 no-op。
  */
-async function commitExistingDup(eff: WebClipIo, dupName: string, normalized: string): Promise<ClipOutcome> {
-  const pagePath = `clips/${dupName}`
-  const sourcePath = `sources/clips/${dupName}`
-  const existing = await eff.api.getPage(pagePath, eff.projectId)
+async function commitExistingDup(
+  eff: WebClipIo,
+  dupNames: string[],
+  normalized: string,
+  article: { title: string; body: string },
+  actor: string,
+  clipMode: ClipMode | undefined,
+): Promise<ClipOutcome | null> {
   const suffix = `-${urlHash8(normalized)}.md`
-  const fallbackTitle = dupName.endsWith(suffix) ? dupName.slice(0, dupName.length - suffix.length) : dupName
-  const { job_id } = await eff.api.createIngestJob([sourcePath], eff.projectId)
-  return {
-    status: "already",
-    title: frontmatterValue(existing?.content ?? "", "title") ?? fallbackTitle,
-    sourcePath,
-    pagePath,
-    jobId: job_id,
-    prevClippedAt: frontmatterValue(existing?.content ?? "", "clipped_at"),
-    prevClippedBy: frontmatterValue(existing?.content ?? "", "clipped_by"),
+  const candidates = await Promise.all(
+    dupNames.map(async (name) => ({ name, page: await eff.api.getPage(`clips/${name}`, eff.projectId) })),
+  )
+  const clippedAtOf = (page: { content: string; updated_at: string }): string =>
+    frontmatterValue(page.content, "clipped_at") ?? "9999"
+  const verified = candidates
+    .filter(({ page }) => {
+      if (page === null) return false
+      const sourceUrl = frontmatterValue(page.content, "source_url")
+      return sourceUrl === undefined || sourceUrl === normalized
+    })
+    .sort((a, b) => {
+      const ta = clippedAtOf(a.page!)
+      const tb = clippedAtOf(b.page!)
+      return ta < tb ? -1 : ta > tb ? 1 : 0
+    })
+  const winner = verified[0]
+  if (winner === undefined) return null
+  const page = winner.page!
+  const pagePath = `clips/${winner.name}`
+  const sourcePath = `sources/clips/${winner.name}`
+  const title = frontmatterValue(page.content, "title") ?? winner.name.slice(0, winner.name.length - suffix.length)
+  const prevClippedAt = frontmatterValue(page.content, "clipped_at")
+  const prevClippedBy = frontmatterValue(page.content, "clipped_by")
+  if (clipMode !== "manual") {
+    const input: SourceMarkdownInput = {
+      title,
+      url: normalized,
+      clippedAt: prevClippedAt ?? eff.now(),
+      clippedBy: prevClippedBy ?? actor,
+      body: article.body,
+    }
+    const sourceMd = buildSourceMarkdown(input)
+    if (sourceMd !== page.content) {
+      await eff.api.writeSource(sourcePath, sourceMd, eff.projectId)
+      const upsert = await eff.api.upsertPage(pagePath, sourceMd, clipFrontmatter(input), eff.projectId)
+      if (upsert === "created") {
+        await eff.api.embedPage(pagePath, eff.projectId, false)
+      } else if (upsert === "updated") {
+        await eff.api.embedPage(pagePath, eff.projectId, true)
+      }
+    }
   }
+  const { job_id } = await eff.api.createIngestJob([sourcePath], eff.projectId)
+  return { status: "already", title, sourcePath, pagePath, jobId: job_id, prevClippedAt, prevClippedBy }
 }
 
 /**
@@ -1194,22 +1283,31 @@ async function commitExistingDup(eff: WebClipIo, dupName: string, normalized: st
  * 6. **恒 createIngestJob([sourcePath])**（I6：重复剪藏也入队——ingested_files 按
  *    路径+内容哈希现成短路，成功=近零成本 no-op、失败=自动重试，失败死局不存在）
  */
+/** commitClipInner 的返回：outcome + 是否 hash 判重重定向（重定向回执不带手工模式的 clipMode/bodyChars——落库的既有件不是本次手工正文，2026-12-05 评审 M-2）。 */
+interface CommitResult {
+  outcome: ClipOutcome
+  redirected: boolean
+}
+
 /** 判重→组稿→changed 才写→嵌入桩→恒入队——orchestrateClip / orchestrateManualClip 共用的写链（方案步骤 2–6）。 */
-async function commitClip(
+async function commitClipInner(
   eff: WebClipIo,
   article: { title: string; body: string },
   normalized: string,
   actor: string,
   clipMode?: ClipMode,
-): Promise<ClipOutcome> {
+): Promise<CommitResult> {
   const fileName = clipFileName(article.title, normalized)
   const sourcePath = `sources/clips/${fileName}`
   const pagePath = `clips/${fileName}`
 
   const existing = await eff.api.getPage(pagePath, eff.projectId)
   if (existing === null) {
-    const dupName = await findSameUrlClip(eff, fileName, normalized)
-    if (dupName !== undefined) return commitExistingDup(eff, dupName, normalized)
+    const dups = await listSameUrlClips(eff, fileName, normalized, clipMode)
+    if (dups !== undefined && dups.length > 0) {
+      const redirected = await commitExistingDup(eff, dups, normalized, article, actor, clipMode)
+      if (redirected !== null) return { outcome: redirected, redirected: true }
+    }
   }
   let clippedAt: string
   let clippedBy: string
@@ -1235,11 +1333,18 @@ async function commitClip(
     ...(clipMode === "manual" ? { clipMode } : {}),
   }
   const sourceMd = buildSourceMarkdown(input)
+  // 手工正文不得覆盖自动抓取页（2026-12-05 评审 I-1）：同标题 slug 走路径判重命中后，
+  // changed 即写会让自撰正文整页替换真实抓取件、还挂在原收藏人名下。既有页本身是 manual
+  // 才允许手工覆盖（老师补全/更正自己粘贴的正文）；既有抓取页保持不动，仍按恒入队口径补整理。
+  const overwriteBlocked =
+    clipMode === "manual" && existing !== null && frontmatterValue(existing.content, "clip_mode") !== "manual"
   const changed = existing === null || existing.content !== sourceMd
   let upsert: "created" | "skipped" | "updated" = "skipped"
-  if (changed) {
+  if (changed && !overwriteBlocked) {
     await eff.api.writeSource(sourcePath, sourceMd, eff.projectId)
     upsert = await eff.api.upsertPage(pagePath, sourceMd, clipFrontmatter(input), eff.projectId)
+  } else if (overwriteBlocked) {
+    console.error(`[web-clip] manual clip: body not applied, existing fetched page kept (${normalized})`)
   }
   if (upsert === "created") {
     await eff.api.embedPage(pagePath, eff.projectId, false)
@@ -1253,7 +1358,18 @@ async function commitClip(
     outcome.prevClippedAt = prevClippedAt
     outcome.prevClippedBy = prevClippedBy
   }
-  return outcome
+  return { outcome, redirected: false }
+}
+
+/** commitClipInner 的 outcome 视图（自动通道只用它）。 */
+async function commitClip(
+  eff: WebClipIo,
+  article: { title: string; body: string },
+  normalized: string,
+  actor: string,
+  clipMode?: ClipMode,
+): Promise<ClipOutcome> {
+  return (await commitClipInner(eff, article, normalized, actor, clipMode)).outcome
 }
 
 export async function orchestrateClip(url: string, actor: string, io?: WebClipIo): Promise<ClipOutcome> {
@@ -1276,9 +1392,14 @@ export async function orchestrateClip(url: string, actor: string, io?: WebClipIo
  * **来源闸（2026-12-04 企微编造入库事故根治②）**：此前完全跳过取回 = 模型可对任何 URL
  * 零抓取自撰 body 直灌库（同 URL 换标题还能绕过路径判重，双缺口叠加成 12-04 事故）。现在
  * 先探一次「取回→提取」：能自动提取 = 该 URL 不需要也不该收手工正文 → `fetchable_url`
- * 拒回（模型应回到只传 url 的自动通道，正文以库内真实抓取为准）；探针失败（WebClipError：
- * 验证码墙/SSRF 门/壳页/解码失败）= 取回路径确实提不了，正是手工通道的设计用途 → 放行；
- * 非 WebClipError 的未预期形态原样上抛（不静默放行自撰正文）。
+ * 拒回（模型应回到只传 url 的自动通道，正文以库内真实抓取为准）。探针失败时只放行内容级
+ * 码（MANUAL_PROBE_PASS_CODES：验证码墙/壳页/解码失败/超帽/非 HTML——取回路径确实提不了，
+ * 正是手工通道的设计用途）；基础设施级与策略级码原样上抛（2026-12-05 评审 I-2：取回层故障时
+ * 不得对所有 URL 全开、守卫拒绝不得经手工通道绕行）；非 WebClipError 的未预期形态同样原样
+ * 上抛（不静默放行自撰正文）。放行记一行日志（能事后区分「撞墙放行」与「取回层故障下放行」）。
+ *
+ * 手工正文的写面（2026-12-05 评审 I-1 / I-3）：同 URL 异名旧藏 → hash 判重重定向、零写入；
+ * 同名既有页是自动抓取页 → 不覆盖；判重辅助失败 → fail-closed（dedupe_unavailable）。
  */
 export async function orchestrateManualClip(
   url: string,
@@ -1294,6 +1415,7 @@ export async function orchestrateManualClip(
     throw new WebClipError("bad_scheme", `bad_scheme: ${parsedUrl.protocol} (only http/https)`)
   }
   let probe: ExtractedArticle | null = null
+  let probeCode: string | undefined
   const cleanTitle = sanitizeClipTitle(title)
   if (cleanTitle === "") {
     throw new WebClipError("empty_content", `empty_content: manual clip title is blank (${normalized})`)
@@ -1316,15 +1438,16 @@ export async function orchestrateManualClip(
   // 此前完全跳过取回 = 模型可对任何 URL 零抓取自撰 body 直灌库（同 URL 换标题还能绕过
   // 路径判重，双缺口叠加成 12-04 事故）。体面的 title/body 先过本地闸（垃圾输入零网络
   // 拒掉），再探一次「取回→提取」：能自动提取 = 该 URL 不需要也不该收手工正文 →
-  // `fetchable_url` 拒回（模型应回到只传 url 的自动通道，正文以库内真实抓取为准）；
-  // 探针失败（WebClipError：验证码墙/SSRF 门/壳页/解码失败）= 取回路径确实提不了，
-  // 正是手工通道的设计用途 → 放行；非 WebClipError 的未预期形态原样上抛（不静默放行）。
+  // `fetchable_url` 拒回（模型应回到只传 url 的自动通道，正文以库内真实抓取为准）。
+  // 探针取回走 probeHtml（handler 可给独立短预算），未注入时复用 fetchHtml。
   try {
-    const fetched = await eff.fetchHtml(normalized)
+    const fetched = await (eff.probeHtml ?? eff.fetchHtml)(normalized)
     const html = decodeBody(fetched.bytes, sniffCharset(fetched.contentType, fetched.bytes))
     probe = await extractArticle(html, fetched.finalUrl)
   } catch (err) {
     if (!(err instanceof WebClipError)) throw err
+    if (!MANUAL_PROBE_PASS_CODES.has(err.code)) throw err
+    probeCode = err.code
   }
   if (probe !== null) {
     throw new WebClipError(
@@ -1332,6 +1455,16 @@ export async function orchestrateManualClip(
       `fetchable_url: ${normalized} fetched and extracted cleanly; manual body rejected (auto channel takes url only)`,
     )
   }
-  const outcome = await commitClip(eff, { title: cleanTitle, body: trimmedBody }, normalized, actor, "manual")
-  return { ...outcome, bodyChars, clipMode: "manual" }
+  // 放行留痕（2026-12-05 评审 I-2 / M-14）：放行码若全是 empty_content 才是常态，
+  // 出现其他码即取回层有异常。
+  console.error(`[web-clip] manual clip: probe ${probeCode ?? "unknown"}; manual body accepted (${normalized})`)
+  const { outcome, redirected } = await commitClipInner(
+    eff,
+    { title: cleanTitle, body: trimmedBody },
+    normalized,
+    actor,
+    "manual",
+  )
+  // 重定向回执不带手工模式字段（落库的既有件不是本次手工正文）
+  return redirected ? outcome : { ...outcome, bodyChars, clipMode: "manual" }
 }

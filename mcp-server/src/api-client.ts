@@ -475,10 +475,15 @@ export class LlmWikiApiClient {
   /**
    * GET /files/:id/list?dir=sources/clips → 目录内普通文件名数组（web-clip hash 判重辅助，
    * 2026-12-04 事故根治①；FileEntry 形状 {name, path, is_dir, size, modified}，只留普通文件名；
-   * 非 2xx 照常上抛——调用方编排层按 best-effort 降级）。
+   * 非 2xx 照常上抛——调用方编排层降级并留痕）。
+   *
+   * **顶层 JSON 数组端点，必须走 doFetch**（同 trainingPlanList / mediaSearch / rosterSearch
+   * 先例）：requestObject 的 requireObject 对数组抛 "expected JSON object"——2026-12-05 评审 C-1
+   * 实锤：经 requestObject 时对任何 2xx 形状都抛，被编排层的 best-effort 降级吞掉后 hash 判重
+   * 在生产上从未生效（三份编排测试全注入 fake ClipApiLike，照不到这个方法）。
    */
   async listClipsDir(projectId = "current"): Promise<string[]> {
-    const json = await this.requestObject(
+    const json = await this.doFetch(
       `/files/${encodeURIComponent(projectId)}/list?dir=${encodeURIComponent("sources/clips")}`,
     )
     if (!Array.isArray(json)) throw new Error("LLM Wiki API response: expected JSON array (files list)")

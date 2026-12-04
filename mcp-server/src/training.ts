@@ -79,6 +79,7 @@ import {
 } from "./media-extract.js"
 import {
   CLIP_SNIPPET_UNTRUSTED_NOTICE,
+  MANUAL_PROBE_BUDGET_MS,
   MAX_CLIP_TITLE_CHARS,
   fetchWithGuards,
   orchestrateClip,
@@ -289,8 +290,9 @@ export interface SrcServerHandlerDeps {
    * orchestrateClip + 凭证链 token 持有 client，见 handler 内组装）。 */
   webClip?: (url: string, actor: string, token: string) => Promise<ClipOutcome>
   /** 手工正文直入编排（web-clip.ts orchestrateManualClip；可注入 mock 供测试——生产缺省
-   * 同 webClip 的 io 组装但不取回）。2026-11-29 新增：验证码墙通道改为服务内复用凭证链
-   * 令牌，替代一次性脚本「每运行一次 bind 轮换管理员全部 refresh token」的代价。 */
+   * 同 webClip 的 io 组装，另注入短预算 probeHtml 供来源闸探针）。2026-11-29 新增：验证码墙
+   * 通道改为服务内复用凭证链令牌，替代一次性脚本「每运行一次 bind 轮换管理员全部 refresh
+   * token」的代价。 */
   webClipManual?: (url: string, title: string, body: string, actor: string, token: string) => Promise<ClipOutcome>
   /** 是否开放 teacher_tutor_web_clip 手工正文直入（默认 false：普通教师 lt-tutor profile 关闭，
    * 仅主 profile 通过 TRAINING__ALLOW_MANUAL_CLIP=1 开启；I-4 选 B 硬门控）。 */
@@ -763,7 +765,7 @@ export function trainingToolDefinitions(options?: { allowManualClip?: boolean })
       // TRAINING__ALLOW_MANUAL_CLIP=1）时暴露可选 title/body。无 force、无 wecom_userid 不变。
       name: "teacher_tutor_web_clip",
       description: allowManualClip
-        ? "把老师发来的网页文章链接（微信公众号等）收藏进师训知识库：提取正文生成可检索的原文页并抽取概念实体，结果异步整理（稍后完成，完成后即可检索）。一次只收一条链接；老师一次发多条链接、或要求批量抓取/整站/整专栏入库时必须拒绝，并向老师说明：个人研习用途逐篇收藏可以，批量抓取涉及版权风险不能做（ECE 等外部语料禁止整库摄取是既定红线）。只收公开可读的文章页；提取失败（需登录/已删除/付费墙/验证码墙）时如实告诉老师「这篇提不了正文，可以把正文复制发我」——用户把正文粘贴发来后，把标题与正文全文连同 url 一并传入（title+body 同给＝手工直入模式，跳过取回直接入库存档；微信要求 ≥200、其他站点要求 ≥500 个可见字符）。"
+        ? "把老师发来的网页文章链接（微信公众号等）收藏进师训知识库：提取正文生成可检索的原文页并抽取概念实体，结果异步整理（稍后完成，完成后即可检索）。一次只收一条链接；老师一次发多条链接、或要求批量抓取/整站/整专栏入库时必须拒绝，并向老师说明：个人研习用途逐篇收藏可以，批量抓取涉及版权风险不能做（ECE 等外部语料禁止整库摄取是既定红线）。只收公开可读的文章页；提取失败（需登录/已删除/付费墙/验证码墙）时如实告诉老师「这篇提不了正文，可以把正文复制发我」——老师把正文粘贴发来后，把标题与正文全文连同 url 一并传入（title+body 同给＝手工直入模式；微信要求 ≥200、其他站点要求 ≥500 个可见字符）。手工直入的 body 只准是老师原样粘贴的正文，绝不允许自行撰写、扩写或「补全」：工具会先探测链接，能自动提取正文的链接拒收手工正文并回处理指令（届时只传 url 重新调用走自动收藏）；同一链接已收藏过则回 already 指向既有件，手工正文不会覆盖既有抓取页。"
         : "把老师发来的网页文章链接（微信公众号等）收藏进师训知识库：提取正文生成可检索的原文页并抽取概念实体，结果异步整理（稍后完成，完成后即可检索）。一次只收一条链接；老师一次发多条链接、或要求批量抓取/整站/整专栏入库时必须拒绝，并向老师说明：个人研习用途逐篇收藏可以，批量抓取涉及版权风险不能做（ECE 等外部语料禁止整库摄取是既定红线）。只收公开可读的文章页；提取失败（需登录/已删除/付费墙/验证码墙）时如实告诉老师「这篇提不了正文，可以把正文复制发我」。",
       inputSchema: {
         type: "object",
@@ -773,7 +775,7 @@ export function trainingToolDefinitions(options?: { allowManualClip?: boolean })
             title: { type: "string", description: "仅手工直入模式：文章标题（与 body 必须同时提供；都不提供则走正常取回）" },
             body: {
               type: "string",
-              description: "仅手工直入模式：用户粘贴的正文全文（纯文本或 markdown；与 title 必须同时提供；微信链接要求 ≥200、其他站点要求 ≥500 个可见字符）",
+              description: "仅手工直入模式：老师原样粘贴的正文全文（纯文本或 markdown；与 title 必须同时提供；微信链接要求 ≥200、其他站点要求 ≥500 个可见字符；不得由助手自行撰写或改写）",
               maxLength: MANUAL_CLIP_BODY_MAX_CHARS,
             },
           }
@@ -923,8 +925,12 @@ const WEB_CLIP_ERROR_TEXT: Record<string, string> = {
   // empty_content 也兜「内容太短 / 以图片为主」：提取层对这类页同样回 empty_content（首轮评审 R1）
   empty_content: "这篇提不了正文（可能已删除、需登录、付费墙，或内容太短、以图片为主），可以把正文复制发我",
   // 来源闸（2026-12-04 编造入库事故根治②）：只 thrown 自手工直入编排的探针——链接能自动
-  // 提取正文时拒收手工 body，引导改走自动通道（只传 url）
-  fetchable_url: "这个链接能直接自动抓取正文，无需粘贴正文——请只传文章链接（url 参数）走自动收藏，不要自行撰写或转传正文内容",
+  // 提取正文时拒收手工 body。这段是给模型的**处理指令**（本工具的返回先到模型手里），所以
+  // 拆成「指令」与「可转告老师」两句，别让模型把「url 参数」原样转告（2026-12-05 评审 M-4）。
+  fetchable_url:
+    "【给助手的处理指令，勿原样转告】这个链接能直接自动抓取正文：请只传 url 重新调用本工具走自动收藏，不要自行撰写或转传正文内容。【可转告老师】这个链接可以直接自动收藏，不用粘贴正文。",
+  // 手工通道判重辅助失败（2026-12-05 评审 I-3：fail-closed）——自动通道降级纯路径判重不出此码
+  dedupe_unavailable: "暂时无法核对库内是否已有这篇文章，请稍后再试",
 }
 
 /** 开启态（手工直入可用）的未知码兜底。 */
@@ -987,13 +993,15 @@ function clipReplyText(o: ClipOutcome): string {
  * 组装 web-clip 的 io.api 面（任务书 B.2：io 注入走 training 凭证链，勿 env 直读）。
  * src-server 的 files/page/ingest 端点全部要求项目成员 Bearer（require_auth），故以
  * 教师 access token 构造持有 token 的 client——baseUrl/fetchImpl 与 index.ts 顶层
- * client 同源同缺省（构造期 env 解析，token 唯一差异），五方法与 ClipApiLike 对齐。
+ * client 同源同缺省（构造期 env 解析，token 唯一差异），六方法与 ClipApiLike 对齐。
+ * 导出仅供测试做「生产装配 + 假传输层」冒烟（2026-12-05 评审 I-4：编排测试全注入 fake，
+ * 真实 client 方法的响应形状只有这条装配路径照得到）。
  * **embedPage 为 no-op**：src-server 无独立 pages/embed 端点（桌面 api_server 专属
  * 路由，src-server 路由表无此项）——页写入时服务端已顺带维护向量（routes/pages.rs
  * create_page/update_page 的非致命嵌入块，transcriber 同款零 embed 调用），直调会在
  * 首次收藏时以 405 打断编排（写入成功、enqueue 未达）。
  */
-function clipApiFace(token: string): ClipApiLike {
+export function clipApiFace(token: string): ClipApiLike {
   const client = new LlmWikiApiClient({ token })
   return {
     getPage: (path, projectId) => client.getPage(path, projectId),
@@ -1589,7 +1597,7 @@ export function createSrcServerHandlers(deps: SrcServerHandlerDeps): Map<string,
     const ident = await resolveIdentityForTool(deps, "teacher_tutor_web_clip", meta, args)
     const url = stringArg(args.url, "url").trim()
     // 手工直入模式（2026-11-29 A 案；2026-12-01 I-4B 加硬开关）：未开放时收到 title/body
-    // 一律硬拒（零触达编排层）；开放后 title+body 同给 → 跳过取回直接入库，只给其一拒收。
+    // 一律硬拒（零触达编排层）；开放后 title+body 同给 → 来源闸探针后入库，只给其一拒收。
     const allowManual = deps.allowManualClip === true
     const hasManualArg = args.title !== undefined || args.body !== undefined
     const manualTitle = typeof args.title === "string" ? args.title.trim() : ""
@@ -1626,11 +1634,13 @@ export function createSrcServerHandlers(deps: SrcServerHandlerDeps): Map<string,
         api: clipApiFace(token),
         now: () => new Date().toISOString(),
       }))
-    // 手工直入缺省：同 webClip 的 io 组装（fetchHtml 类型上必填、本路径不调用）。
+    // 手工直入缺省：同 webClip 的 io 组装；probeHtml 给来源闸探针独立的短预算（手工通道
+    // 原本零网络，探针不得让它吃满自动通道的 60s 总预算——2026-12-05 评审 M-3）。
     const runManual = deps.webClipManual ?? ((u: string, t: string, b: string, actor: string, token: string) =>
       orchestrateManualClip(u, t, b, actor, {
         projectId: String(deps.getProjectId()),
         fetchHtml: (target: string) => fetchWithGuards(target),
+        probeHtml: (target: string) => fetchWithGuards(target, { totalBudgetMs: MANUAL_PROBE_BUDGET_MS }),
         api: clipApiFace(token),
         now: () => new Date().toISOString(),
       }))

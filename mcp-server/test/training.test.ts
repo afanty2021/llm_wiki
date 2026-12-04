@@ -1748,6 +1748,48 @@ test("web_clip·manual：fetchable_url（来源闸，2026-12-04 编造入库根�
   assert.ok(!text.includes("复制发我"), "不得指路粘贴正文——该链接能自动抓取，粘贴是反方向指引")
 })
 
+test("web_clip·manual：fetchable_url 文案拆成「给助手的处理指令」+「可转告老师」两句（2026-12-05 M-4：别让模型把「url 参数」转告老师）", async () => {
+  const handlers = makeHandlers(async () => { throw new Error("no fetch") }, {
+    webClipManual: async () => { throw new WebClipError("fetchable_url") },
+    allowManualClip: true,
+  })
+  const text = toolText(await handlers.get("teacher_tutor_web_clip")!({
+    wecom_userid: "t1",
+    url: "https://mp.weixin.qq.com/s/abc",
+    title: "标题",
+    body: "正文",
+  }))
+  assert.match(text, /【给助手的处理指令，勿原样转告】/)
+  assert.match(text, /【可转告老师】/)
+  assert.ok(!text.includes("url 参数"), "面向模型的参数名不进可转告文案")
+})
+
+test("web_clip·manual：dedupe_unavailable（手工通道判重辅助 fail-closed，2026-12-05 I-3）→ 「暂时无法核对、稍后再试」，不指路粘贴", async () => {
+  const handlers = makeHandlers(async () => { throw new Error("no fetch") }, {
+    webClipManual: async () => { throw new WebClipError("dedupe_unavailable") },
+    allowManualClip: true,
+  })
+  const text = toolText(await handlers.get("teacher_tutor_web_clip")!({
+    wecom_userid: "t1",
+    url: "https://mp.weixin.qq.com/s/abc",
+    title: "标题",
+    body: "正文",
+  }))
+  assert.match(text, /暂时无法核对库内是否已有这篇文章/)
+  assert.ok(!text.includes("复制发我"), "判重辅助故障不是正文问题，不得指路重新粘贴")
+})
+
+test("web_clip·工具描述（manual 开启态）与来源闸后的行为一致：不再写「跳过取回」，明示先探测、body 不得自撰、already 不覆盖（2026-12-05 M-5）", () => {
+  const tool = buildTools("src-server", { allowManualClip: true }).find((t) => t.name === "teacher_tutor_web_clip")!
+  const description = tool.description
+  assert.ok(!description.includes("跳过取回"), "来源闸之后手工直入不再跳过取回")
+  for (const must of ["绝不允许自行撰写", "工具会先探测链接", "只传 url 重新调用", "手工正文不会覆盖既有抓取页"]) {
+    assert.ok(description.includes(must), `description 须含要点「${must}」`)
+  }
+  const body = (tool.inputSchema.properties as Record<string, { description?: string }>).body
+  assert.ok(body?.description?.includes("不得由助手自行撰写或改写"), "body 参数描述须明示不得自撰")
+})
+
 test("web_clip·关闭态（lt-tutor profile）：fetch 撞 empty_content / 未知码不得指路「把正文复制发我」（2026-12-02 R2 M-A1）", async () => {
   // 手工直入硬关时工具 schema 无 title/body、传了也被硬拒——教师撞验证码墙 / 付费墙时
   // 若文案仍叫他把正文粘贴过来，等于把他引向一条收不了的通道。
