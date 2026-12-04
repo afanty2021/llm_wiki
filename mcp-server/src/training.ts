@@ -922,6 +922,9 @@ const WEB_CLIP_ERROR_TEXT: Record<string, string> = {
   undecodable: "页面编码异常读不了",
   // empty_content 也兜「内容太短 / 以图片为主」：提取层对这类页同样回 empty_content（首轮评审 R1）
   empty_content: "这篇提不了正文（可能已删除、需登录、付费墙，或内容太短、以图片为主），可以把正文复制发我",
+  // 来源闸（2026-12-04 编造入库事故根治②）：只 thrown 自手工直入编排的探针——链接能自动
+  // 提取正文时拒收手工 body，引导改走自动通道（只传 url）
+  fetchable_url: "这个链接能直接自动抓取正文，无需粘贴正文——请只传文章链接（url 参数）走自动收藏，不要自行撰写或转传正文内容",
 }
 
 /** 开启态（手工直入可用）的未知码兜底。 */
@@ -998,6 +1001,7 @@ function clipApiFace(token: string): ClipApiLike {
     upsertPage: (path, md, frontmatter, projectId) => client.upsertPage(path, md, frontmatter, projectId),
     embedPage: async () => null,
     createIngestJob: (sourcePaths, projectId) => client.createIngestJob(sourcePaths, projectId),
+    listClipsDir: (projectId) => client.listClipsDir(projectId),
   }
 }
 

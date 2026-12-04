@@ -472,6 +472,26 @@ export class LlmWikiApiClient {
     })
   }
 
+  /**
+   * GET /files/:id/list?dir=sources/clips → 目录内普通文件名数组（web-clip hash 判重辅助，
+   * 2026-12-04 事故根治①；FileEntry 形状 {name, path, is_dir, size, modified}，只留普通文件名；
+   * 非 2xx 照常上抛——调用方编排层按 best-effort 降级）。
+   */
+  async listClipsDir(projectId = "current"): Promise<string[]> {
+    const json = await this.requestObject(
+      `/files/${encodeURIComponent(projectId)}/list?dir=${encodeURIComponent("sources/clips")}`,
+    )
+    if (!Array.isArray(json)) throw new Error("LLM Wiki API response: expected JSON array (files list)")
+    const names: string[] = []
+    for (const entry of json) {
+      if (entry !== null && typeof entry === "object" && (entry as { is_dir?: unknown }).is_dir === false) {
+        const name = (entry as { name?: unknown }).name
+        if (typeof name === "string") names.push(name)
+      }
+    }
+    return names
+  }
+
   /** GET /projects/:id/page?path= → wiki 页 {content, updated_at}；404（ApiNotFoundError）→ null。 */
   async getPage(
     path: string,

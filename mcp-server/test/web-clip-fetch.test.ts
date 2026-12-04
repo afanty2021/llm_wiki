@@ -671,6 +671,8 @@ function fakeIo(o: {
   now?: string
   projectId?: string
   html?: string
+  /** manual 用例注墙：来源闸探针（fetchHtml）抛 ssrf_blocked = 取回路径提不了 → 放行手工正文。 */
+  wall?: boolean
 }): { io: WebClipIo; calls: FakeCall[] } {
   const calls: FakeCall[] = []
   const record = (method: FakeCall["method"], ...args: unknown[]): void => {
@@ -680,6 +682,7 @@ function fakeIo(o: {
     projectId: o.projectId ?? "7",
     fetchHtml: async (url: string): Promise<FetchGuardResult> => {
       record("fetchHtml", url)
+      if (o.wall === true) throw new WebClipError("ssrf_blocked", "fixture wall")
       return {
         bytes: bytes(o.html ?? clipHtml("初中英语教师如何维持口语水平")),
         contentType: "text/html; charset=utf-8",
@@ -706,6 +709,9 @@ function fakeIo(o: {
         record("createIngestJob", sourcePaths, projectId)
         return { job_id: "job-123" }
       },
+      // hash 判重辅助（2026-12-04）：本文件聚焦取回/提取/写链，判重目录恒空 = 永不重定向，
+      // 不进 record（既有调用序断言不感知；重定向语义在 web-clip-orchestrate.test.ts 钉）
+      listClipsDir: async () => [],
     },
     now: () => o.now ?? "2026-10-18T08:00:00.000Z",
   }
@@ -1009,18 +1015,18 @@ test("createIngestJob·POST /projects/:id/ingest {source_paths} → {job_id}（�
 
 const MANUAL_BODY = "这是手工粘贴的正文段落，讨论初中英语口语教学方法与课堂实践经验总结，内容足够长以通过微信可见字符阈值。".repeat(6)
 
-test("manual·新建流：零取回（fetchHtml 不被调）、写链与 enqueue 同 orchestrateClip、bodyChars 回传", async () => {
-  const { io, calls } = fakeIo({ existing: null })
+test("manual·新建流：来源闸探针恰好一次（撞墙放行）、写链与 enqueue 同 orchestrateClip、bodyChars 回传（2026-12-04 来源闸）", async () => {
+  const { io, calls } = fakeIo({ existing: null, wall: true })
   const outcome = await orchestrateManualClip(CLIP_URL, CLIP_TITLE, MANUAL_BODY, "李老师", io)
 
   assert.equal(outcome.status, "created")
   assert.equal(outcome.title, CLIP_TITLE)
   assert.ok((outcome.bodyChars ?? 0) > 0, "manual 模式须回传 bodyChars（可见字符口径）")
-  assert.ok(!calls.some((c) => c.method === "fetchHtml"), "手工直入不得发起网络取回")
+  assert.equal(calls.filter((c) => c.method === "fetchHtml").length, 1, "来源闸探针恰好取回一次（放行=探针失败）")
   assert.deepEqual(
     calls.map((c) => c.method),
-    ["getPage", "writeSource", "upsertPage", "embedPage", "createIngestJob"],
-    "写链调用序与 orchestrateClip 一致（除无 fetchHtml）",
+    ["fetchHtml", "getPage", "writeSource", "upsertPage", "embedPage", "createIngestJob"],
+    "探针在最前（title/body 阈值之后），写链调用序与 orchestrateClip 一致",
   )
   const { sourcePath, pagePath } = expectedPaths()
   assert.equal(outcome.sourcePath, sourcePath)
@@ -1041,7 +1047,7 @@ test("manual·非微信阈值 500（2026-12-01 I-2，与取回路径 Readability
   )
   assert.equal(short.calls.length, 0, "非微信 499 可见字符：闸失败须零 API 调用")
 
-  const exact = fakeIo({ existing: null })
+  const exact = fakeIo({ existing: null, wall: true })
   const outcome = await orchestrateManualClip("https://example.com/a", "非微信正文", "字".repeat(500), "李老师", exact.io)
   assert.equal(outcome.status, "created")
   assert.equal(outcome.bodyChars, 500)
@@ -1076,7 +1082,7 @@ test("manual·URL scheme 校验（M3：与 fetchWithGuards 同口径）：非 ht
 })
 
 test("manual·clip_mode 来源标记（I-1）：md 与 upsertPage frontmatter 带 clip_mode: manual，载荷带 clipMode；取回路径不带", async () => {
-  const manual = fakeIo({ existing: null })
+  const manual = fakeIo({ existing: null, wall: true })
   const outcome = await orchestrateManualClip(CLIP_URL, CLIP_TITLE, MANUAL_BODY, "李老师", manual.io)
   const written = manual.calls.find((c) => c.method === "writeSource")!.args[1] as string
   assert.match(written, /clip_mode: "manual"/, "手工页 md 须带 clip_mode: manual")
@@ -1099,7 +1105,7 @@ test("manual·零宽填充过不了阈值（同工具不可见字符剥除口径
 })
 
 test("manual·标题经 sanitizeClipTitle 清洗；空白标题抛 empty_content 且零调用", async () => {
-  const { io, calls } = fakeIo({ existing: null })
+  const { io, calls } = fakeIo({ existing: null, wall: true })
   const outcome = await orchestrateManualClip(CLIP_URL, `  ${CLIP_TITLE}  `, MANUAL_BODY, "李老师", io)
   assert.equal(outcome.title, CLIP_TITLE)
   assert.ok(calls.some((c) => c.method === "getPage"), "标题合格才进写链")
@@ -1110,12 +1116,12 @@ test("manual·标题经 sanitizeClipTitle 清洗；空白标题抛 empty_content
 })
 
 test("manual·同文重存：clipped_at/by 原样保留 + 内容未变零写放大但仍 enqueue（I5/I6）", async () => {
-  const first = fakeIo({ existing: null, now: "2026-11-01T08:00:00.000Z" })
+  const first = fakeIo({ existing: null, now: "2026-11-01T08:00:00.000Z", wall: true })
   await orchestrateManualClip(CLIP_URL, CLIP_TITLE, MANUAL_BODY, "李老师", first.io)
   const upsertCall = first.calls.find((c) => c.method === "upsertPage")!
   const storedMd = upsertCall.args[1] as string
 
-  const second = fakeIo({ existing: { content: storedMd, updated_at: "x" }, now: "2026-11-29T09:00:00.000Z" })
+  const second = fakeIo({ existing: { content: storedMd, updated_at: "x" }, now: "2026-11-29T09:00:00.000Z", wall: true })
   const outcome = await orchestrateManualClip(CLIP_URL, CLIP_TITLE, MANUAL_BODY, "王老师", second.io)
   assert.equal(outcome.status, "already")
   assert.equal(outcome.prevClippedAt, "2026-11-01T08:00:00.000Z", "原收藏时刻保留（I5）")

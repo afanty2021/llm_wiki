@@ -1731,6 +1731,23 @@ test("web_clip·manual：empty_content → 定制文案（不指回「复制发�
   assert.ok(!text.includes("可以把正文复制发我"), "不得循环指路回「复制发我」")
 })
 
+test("web_clip·manual：fetchable_url（来源闸，2026-12-04 编造入库根治②）→ 引导只传 url 走自动通道", async () => {
+  const handlers = makeHandlers(async () => { throw new Error("no fetch") }, {
+    webClipManual: async () => { throw new WebClipError("fetchable_url") },
+    allowManualClip: true,
+  })
+  const result = await handlers.get("teacher_tutor_web_clip")!({
+    wecom_userid: "t1",
+    url: "https://mp.weixin.qq.com/s/abc",
+    title: "标题",
+    body: "正文",
+  })
+  const text = toolText(result)
+  assert.match(text, /自动收藏/, "文案须引导改走自动通道（只传 url）")
+  assert.ok(text.includes("不要自行撰写"), "文案须明示不得自撰正文（SKILL 铁律的工具侧回声）")
+  assert.ok(!text.includes("复制发我"), "不得指路粘贴正文——该链接能自动抓取，粘贴是反方向指引")
+})
+
 test("web_clip·关闭态（lt-tutor profile）：fetch 撞 empty_content / 未知码不得指路「把正文复制发我」（2026-12-02 R2 M-A1）", async () => {
   // 手工直入硬关时工具 schema 无 title/body、传了也被硬拒——教师撞验证码墙 / 付费墙时
   // 若文案仍叫他把正文粘贴过来，等于把他引向一条收不了的通道。
