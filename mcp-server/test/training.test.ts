@@ -7,7 +7,7 @@ import { test } from "node:test"
 import { LlmWikiApiClient, resolveApiForm } from "../src/api-client.js"
 import { TeacherCredentialStore, ToolArgumentError, createSrcServerHandlers, defaultManualClipIo, formatSearchResults, joinTLink, manualProbeHtml, manualProbeOptions, trainingToolDefinitions } from "../src/training.js"
 import { assertSrcServerEnv, buildTools } from "../src/index.js"
-import { CLIP_SNIPPET_UNTRUSTED_NOTICE, WebClipError, type ClipOutcome } from "../src/web-clip.js"
+import { CLIP_SNIPPET_UNTRUSTED_NOTICE, WebClipError, fetchWithGuards, type ClipOutcome } from "../src/web-clip.js"
 
 // 全部 mock 驱动：不依赖任何 live src-server。
 const BASE = "http://127.0.0.1:8080"
@@ -1377,6 +1377,8 @@ test("web_clip·工具定义：required 仍仅 url；无 force、无 wecom_useri
   assert.deepEqual(closed!.inputSchema.required, ["url"])
   assert.equal(closed!.inputSchema.additionalProperties, false)
   assert.ok(!closed!.description.includes("手工直入"), "未开放：description 不教手工直入")
+  assert.ok(!closed!.description.includes("复制发我"), "未开放：description 不得把老师引向收不了的粘贴通道（2026-12-05 复查 Minor-10 清账）")
+  assert.ok(closed!.description.includes("换一篇公开可读"), "未开放：提取失败指引 = 换一篇公开可读链接（与关闭态文案 WEB_CLIP_ERROR_TEXT_MANUAL_CLOSED 同口径）")
 
   // 开放侧（主 profile TRAINING__ALLOW_MANUAL_CLIP=1）：既有契约全部保留
   const tool = buildTools("src-server", { allowManualClip: true }).find((t) => t.name === "teacher_tutor_web_clip")
@@ -1796,6 +1798,18 @@ test("web_clip·生产装配：defaultManualClipIo 注入 probeHtml 且接 manua
   assert.equal(io.probeHtml, manualProbeHtml, "probeHtml 必须接 manualProbeHtml——探针独立预算的装配事实（删掉注入行 / 改接别的取回即红）")
   assert.notEqual(io.fetchHtml, io.probeHtml, "探针不得复用 fetchHtml 的常规预算")
   assert.deepEqual(manualProbeOptions(), { totalBudgetMs: 20000 }, "探针预算 = MANUAL_PROBE_BUDGET_MS(20s)，不得吃满自动通道 60s（评审 M-3）")
+})
+
+test("web_clip·探针预算传递一跳：manualProbeHtml 以 manualProbeOptions() 调 guards（2026-12-05 复查披露钉：manualProbeHtml→fetchWithGuards 的选项传递原先无钉）", async () => {
+  const calls: Array<{ target: string; opts: unknown }> = []
+  const fakeGuards = (async (target: string, opts?: { totalBudgetMs: number }) => {
+    calls.push({ target, opts })
+    return { bytes: new Uint8Array(0), contentType: null, finalUrl: target }
+  }) as typeof fetchWithGuards
+  await manualProbeHtml("https://example.com/probe-me", fakeGuards)
+  assert.equal(calls.length, 1, "探针恰好调一次注入的 guards")
+  assert.equal(calls[0]!.target, "https://example.com/probe-me")
+  assert.deepEqual(calls[0]!.opts, { totalBudgetMs: 20000 }, "预算必须显式经 manualProbeOptions() 传入——删选项参数（回落 fetchWithGuards 缺省预算）或换预算值即红")
 })
 
 test("web_clip·关闭态（lt-tutor profile）：fetch 撞 empty_content / 未知码不得指路「把正文复制发我」（2026-12-02 R2 M-A1）", async () => {

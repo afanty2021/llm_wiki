@@ -768,7 +768,7 @@ export function trainingToolDefinitions(options?: { allowManualClip?: boolean })
       name: "teacher_tutor_web_clip",
       description: allowManualClip
         ? "把老师发来的网页文章链接（微信公众号等）收藏进师训知识库：提取正文生成可检索的原文页并抽取概念实体，结果异步整理（稍后完成，完成后即可检索）。一次只收一条链接；老师一次发多条链接、或要求批量抓取/整站/整专栏入库时必须拒绝，并向老师说明：个人研习用途逐篇收藏可以，批量抓取涉及版权风险不能做（ECE 等外部语料禁止整库摄取是既定红线）。只收公开可读的文章页；提取失败（需登录/已删除/付费墙/验证码墙）时如实告诉老师「这篇提不了正文，可以把正文复制发我」——老师把正文粘贴发来后，把标题与正文全文连同 url 一并传入（title+body 同给＝手工直入模式；微信要求 ≥200、其他站点要求 ≥500 个可见字符）。手工直入的 body 只准是老师原样粘贴的正文，绝不允许自行撰写、扩写或「补全」：工具会先探测链接，能自动提取正文的链接拒收手工正文并回处理指令（届时只传 url 重新调用走自动收藏）；同一链接已收藏过则回 already 指向既有件，手工正文不会覆盖既有抓取页。"
-        : "把老师发来的网页文章链接（微信公众号等）收藏进师训知识库：提取正文生成可检索的原文页并抽取概念实体，结果异步整理（稍后完成，完成后即可检索）。一次只收一条链接；老师一次发多条链接、或要求批量抓取/整站/整专栏入库时必须拒绝，并向老师说明：个人研习用途逐篇收藏可以，批量抓取涉及版权风险不能做（ECE 等外部语料禁止整库摄取是既定红线）。只收公开可读的文章页；提取失败（需登录/已删除/付费墙/验证码墙）时如实告诉老师「这篇提不了正文，可以把正文复制发我」。",
+        : "把老师发来的网页文章链接（微信公众号等）收藏进师训知识库：提取正文生成可检索的原文页并抽取概念实体，结果异步整理（稍后完成，完成后即可检索）。一次只收一条链接；老师一次发多条链接、或要求批量抓取/整站/整专栏入库时必须拒绝，并向老师说明：个人研习用途逐篇收藏可以，批量抓取涉及版权风险不能做（ECE 等外部语料禁止整库摄取是既定红线）。只收公开可读的文章页；提取失败（需登录/已删除/付费墙/验证码墙）时如实告诉老师「这篇提不了正文」，并请老师换一篇公开可读的文章链接——本工具不收粘贴正文，不要让老师把正文发来。",
       inputSchema: {
         type: "object",
         properties: allowManualClip
@@ -1020,9 +1020,13 @@ export function manualProbeOptions(): { totalBudgetMs: number } {
   return { totalBudgetMs: MANUAL_PROBE_BUDGET_MS }
 }
 
-/** 手工来源闸探针专用取回：独立短预算（2026-12-05 评审 M-3），与自动通道 fetchHtml 的常规 60s 预算区分。 */
-export function manualProbeHtml(target: string): Promise<FetchGuardResult> {
-  return fetchWithGuards(target, manualProbeOptions())
+/**
+ * 手工来源闸探针专用取回：独立短预算（2026-12-05 评审 M-3），与自动通道 fetchHtml 的常规 60s
+ * 预算区分。guards 参数是测试注入接缝（缺省 fetchWithGuards）——钉「探针预算确实经
+ * manualProbeOptions() 传入 fetchWithGuards」这一跳（2026-12-05 复查披露项清账）。
+ */
+export function manualProbeHtml(target: string, guards: typeof fetchWithGuards = fetchWithGuards): Promise<FetchGuardResult> {
+  return guards(target, manualProbeOptions())
 }
 
 /**

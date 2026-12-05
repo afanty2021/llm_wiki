@@ -2,6 +2,12 @@
 
 ## 📋变更记录 (Changelog)
 
+### 2026-12-05（下午·续） - 复查席挂账清账批：Minor-10/11 + 探针预算传递一跳披露钉
+- ✅ **Minor-10**：`teacher_tutor_web_clip` 关闭态 description 去掉「可以把正文复制发我」尾句（与 M-A1 关闭态文案相抵——lt-tutor 形态 schema 无 title/body，粘贴指引是引向收不了的通道）→ 改「如实告知提不了正文 + 请换一篇公开可读链接 + 本工具不收粘贴正文」；关闭态 description 新钉两断言（禁「复制发我」、须含「换一篇公开可读」）。
+- ✅ **Minor-11**：`clip-pollution-rollback.md` 门 1 补「所有者本人」可操作判据（二选一）：企微会话 = 发起者 `wecom_userid` 是所有者自测号 `ggtms`（名册教师账号一律不算）；本地终端会话 = 所有者第一人称明确下令（cron/oneshot 自动回合不算「所有者在场」）。
+- ✅ **披露钉**：`manualProbeHtml` 加 guards 注入接缝（第二参缺省 `fetchWithGuards`，生产行为零变化）+ 调用形状钉——「探针预算确实经 `manualProbeOptions()` 传入 fetchWithGuards」这一跳由披露转实测：变异 G4a（删选项参数）/G4b（预算改 60s）全 KILLED 且仅新钉红（账本应杀 24→26 全杀，`mutate_full.py` 归档补定义）。
+- 422→**423 用例**；已部署：dist `3118cfdb…`→`2887df96…`（34 件）+ **网关重启**（kickstart -k，pid 65127→19612；description 变更须刷新进程内注册，杀子进程不够）；schema cache 双 profile 实证——主 profile=开启态形状不变（粘贴指引按设计保留）、lt-tutor 条目重启后刷新（「复制发我」消失、「换一篇公开可读」在）；技能 `clip-pollution-rollback.md` diff -rq 仓源↔live 零差异（references 现读盘即生效）。挂账三项（§9.7）当日全清。
+
 ### 2026-12-05（下午） - 收口批 max 复查席 With-fixes 最小补丁批（C0/I1/M11）
 - 🔍 **max 复查席**（GLM-5.4$max Read-only 席，报告=reviews/2026-12-05-todays-changes-max/ 复查报告）：收口批对标问题全部真修、无同级新缺陷；1 Important（IMP-1 变异账本不可复核）+ 11 Minor。
 - ✅ **IMP-1**：变异账本重生成（`evidence/fix-mutation-ledger.txt`，每枚附变异定义+杀手用例+实测；旧口径留档 `-run3.txt`）；F1b–F20 全量重跑 19 杀 + F2 等价存活（披露）；原评审 M9/M14 按名重跑**转 KILLED**（§七 P0-a 要求闭环）；新增 G1（M-4 文案前缀）/G2（I-1 既有 manual 允许覆盖）/G3（probeHtml 装配注入）三枚全杀；§9.1 的 M-3/M-4/M-5a 证据挂错订正。
