@@ -2,6 +2,14 @@
 
 ## 📋变更记录 (Changelog)
 
+### 2026-12-05（下午） - 收口批 max 复查席 With-fixes 最小补丁批（C0/I1/M11）
+- 🔍 **max 复查席**（GLM-5.4$max Read-only 席，报告=reviews/2026-12-05-todays-changes-max/ 复查报告）：收口批对标问题全部真修、无同级新缺陷；1 Important（IMP-1 变异账本不可复核）+ 11 Minor。
+- ✅ **IMP-1**：变异账本重生成（`evidence/fix-mutation-ledger.txt`，每枚附变异定义+杀手用例+实测；旧口径留档 `-run3.txt`）；F1b–F20 全量重跑 19 杀 + F2 等价存活（披露）；原评审 M9/M14 按名重跑**转 KILLED**（§七 P0-a 要求闭环）；新增 G1（M-4 文案前缀）/G2（I-1 既有 manual 允许覆盖）/G3（probeHtml 装配注入）三枚全杀；§9.1 的 M-3/M-4/M-5a 证据挂错订正。
+- ✅ **Minor-1/2/3**：覆盖阻断路径回执不再带 `clipMode`/`bodyChars`（`CommitResult.blocked`，与落库 frontmatter 同源契约）；自动通道就地更新既有 manual 页的**非对称语义定案为 declare+钉**（真实抓取为准，重写后 md 不带手工标记——新钉一枚）；手工 io 装配抽 `defaultManualClipIo`/`manualProbeHtml`/`manualProbeOptions` 可导出工厂 + 装配钉（原删 `probeHtml` 注入行套件仍绿的盲区闭合）。
+- 📄 **Minor-4/5/8/9**：约束 4 依据订正（`llm-wiki-training` 条目 `ttl_ms: 0`，陈旧面=网关进程内注册而非磁盘缓存）；约束 9 三查①从「非空」收紧为「须解析到用户插件目录路径」；M-13 的 #37 记档落 report §9.7；real-llm 注释「思考块已禁用」改显式未取证（--jinja 提示恢复）；web-clip.ts 三处残留注释清污（I-3 后「降级」口径、步骤 4 覆盖阻断、手工通道 docstring「跳过常驻链」改「探针只判可提取性」）。
+- 🗂 **Minor-6/7**：`memory-plugin-userdir-smoke.txt` 补注 B 段「gateway cmd configured: False」量的是懒建 supervisor 未初始化、非发现失败；`deploy-verification.txt` 补 post 文件数 34 与提交树等价口径；冒烟脚本已在评审目录 scripts/（本轮核实在位）。
+- 420→**422 用例**（+装配钉、+自动覆盖 manual 钉）；已部署：dist `b0eb7935…`→`3118cfdb…`（34 件），MCP 子进程重拉，加载冒烟过（纯代码变更，无 env/description 变更，无需 reload）。Minor-10（关闭态 description 与 M-A1 文案相抵）与 Minor-11（「所有者本人」判据）按复查席建议挂下次 description/技能批次。
+
 ### 2026-12-05 - web_clip 手工通道收口批（「今日变更」max 评审 1C/4I/9M + 技能 I-6）+ 12-04 三笔补账
 - ✅ **补账（12-04 三笔，评审 M-5）**：① `3788fcd6` real-llm 测试缺省模型 `Qwen3.6-35B-A3B-UD-Q4_K_M.gguf` → `Qwen4-35B-A3B-4bit`（omlx 本地换型同批，env 可覆盖）；② `ebe85608` lt-teacher-tutor 回仓 12-04 live patch（手工通道 body 来源铁律 + 编造污染回滚路径）；③ `5632e211` web_clip 手工通道双缺口根治——来源闸 `fetchable_url` + urlhash 判重重定向（评审订正：**hash 判重在该提交里线上从未生效**，见下 C-1）。
 - ✅ **收口批（本笔；评审报告 docs/superpowers/reviews/2026-12-05-todays-changes-max/）**：**C-1** `LlmWikiApiClient.listClipsDir` 经 `requestObject` 对顶层数组必抛，被 `findSameUrlClip` 静默吞成降级——hash 判重恒不生效、每次新收藏多一次必抛的 localhost GET；改走 `doFetch` + 只收文件项，client 级数组夹具测试 + 两份复现转正为回归钉。**I-1** 同题覆盖变体（手工 body 的标题 slug 撞既有抓取件 → 覆盖真实原文）→ 手工永不覆盖既有非 manual 页（零写入、回 `already`）。**I-2** 来源闸 fail-open（原放行全部 11 个错误码）→ 白名单 4 个内容级码（`empty_content` / `undecodable` / `too_large` / `bad_content_type`），`dns_failed` / `fetch_failed` 与 `ssrf_blocked` 等守卫码一律拒收，放行记探针错误码。**I-3** 降级无观测 → 记 stderr（类别 + status，不含 token）；手工通道判重辅助失败 fail-closed 回 `dedupe_unavailable`（自动通道维持降级）。**I-4** 测试缺口 → 非 `WebClipError` 上抛、自名排除、生产装配冒烟（`clipApiFace` + 假传输层）等钉。**Minor**：hash 命中后比对 frontmatter `source_url`（M-12）、多候选按 `clipped_at` 取最早、候选页缺失不算重复、正文不同则就地更新既有件（M-1/M-2）、探针独立 20s 预算（M-3）、`fetchable_url` 文案拆「给助手的指令 / 可转告老师」两句（M-4）、工具 description 与注释去掉「跳过取回直接入库」（M-5）。mcp-server 391→401→**420 用例**；收口批变异 F1b–F20 全杀（F2 为等价变异）。

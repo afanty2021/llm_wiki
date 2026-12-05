@@ -88,6 +88,8 @@ import {
   WebClipError,
   type ClipApiLike,
   type ClipOutcome,
+  type FetchGuardResult,
+  type WebClipIo,
 } from "./web-clip.js"
 
 // ToolArgumentError 定义迁至 identity.ts（resolveIdentity 需抛出同款类）；
@@ -1013,6 +1015,31 @@ export function clipApiFace(token: string): ClipApiLike {
   }
 }
 
+/** 手工来源闸探针的取回选项（独立导出，测试钉预算本身——2026-12-05 复查 Minor-3）。 */
+export function manualProbeOptions(): { totalBudgetMs: number } {
+  return { totalBudgetMs: MANUAL_PROBE_BUDGET_MS }
+}
+
+/** 手工来源闸探针专用取回：独立短预算（2026-12-05 评审 M-3），与自动通道 fetchHtml 的常规 60s 预算区分。 */
+export function manualProbeHtml(target: string): Promise<FetchGuardResult> {
+  return fetchWithGuards(target, manualProbeOptions())
+}
+
+/**
+ * 手工直入的缺省 io 装配（生产缺省 = createSrcServerHandlers 的 runManual 缺省；导出仅供测试
+ * 钉「probeHtml 必须被注入且接 manualProbeHtml」的装配事实——2026-12-05 复查 Minor-3：原先
+ * 探针装配是 handler 内联对象字面量，删掉 probeHtml 注入行套件仍绿，盲区在此闭合）。
+ */
+export function defaultManualClipIo(projectId: string, token: string): WebClipIo {
+  return {
+    projectId,
+    fetchHtml: (target: string) => fetchWithGuards(target),
+    probeHtml: manualProbeHtml,
+    api: clipApiFace(token),
+    now: () => new Date().toISOString(),
+  }
+}
+
 function jsonResult(value: unknown): ToolOutput {
   return textResult(JSON.stringify(value, null, 2))
 }
@@ -1634,16 +1661,10 @@ export function createSrcServerHandlers(deps: SrcServerHandlerDeps): Map<string,
         api: clipApiFace(token),
         now: () => new Date().toISOString(),
       }))
-    // 手工直入缺省：同 webClip 的 io 组装；probeHtml 给来源闸探针独立的短预算（手工通道
-    // 原本零网络，探针不得让它吃满自动通道的 60s 总预算——2026-12-05 评审 M-3）。
+    // 手工直入缺省：defaultManualClipIo（含来源闸探针的独立短预算 probeHtml——2026-12-05
+    // 评审 M-3；装配事实由 defaultManualClipIo 的装配钉保护，2026-12-05 复查 Minor-3）。
     const runManual = deps.webClipManual ?? ((u: string, t: string, b: string, actor: string, token: string) =>
-      orchestrateManualClip(u, t, b, actor, {
-        projectId: String(deps.getProjectId()),
-        fetchHtml: (target: string) => fetchWithGuards(target),
-        probeHtml: (target: string) => fetchWithGuards(target, { totalBudgetMs: MANUAL_PROBE_BUDGET_MS }),
-        api: clipApiFace(token),
-        now: () => new Date().toISOString(),
-      }))
+      orchestrateManualClip(u, t, b, actor, defaultManualClipIo(String(deps.getProjectId()), token)))
     try {
       // actor=ident.wecomUserid（training 教师标识口径：其他 teacher_tutor 工具
       // 怎么标识当前教师就怎么传——写入 frontmatter clipped_by / already 判重保留）

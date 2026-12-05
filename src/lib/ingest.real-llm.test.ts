@@ -33,8 +33,11 @@ const LLM_PROVIDER = (process.env.LLM_PROVIDER ?? "ollama") as "ollama" | "minim
 // Local omlx server (OpenAI-compatible). The default matches the base_url of the
 // local provider row in src-server's llm_providers (`http://127.0.0.1:8001`; the
 // former 192.168.1.50:8080 box is gone) — set OLLAMA_URL when running elsewhere.
-// Works via the `ollama` provider (same /v1/chat/completions endpoint shape);
-// Qwen4's default thinking block is disabled by the model-side chat template.
+// Works via the `ollama` provider (same /v1/chat/completions endpoint shape).
+// NOTE (2026-12-05 review): "Qwen4 thinking blocks are disabled by the model-side
+// chat template" is UNVERIFIED on omlx — if reasoning blocks leak into completions,
+// disable them in the serving stack (llama.cpp needs `--jinja` for
+// chat_template_kwargs) instead of blaming the pipeline.
 const OLLAMA_URL = process.env.OLLAMA_URL ?? "http://127.0.0.1:8001"
 const OLLAMA_MODEL = process.env.OLLAMA_MODEL ?? "Qwen4-35B-A3B-4bit"
 const MINIMAX_API_KEY = process.env.MINIMAX_API_KEY ?? ""

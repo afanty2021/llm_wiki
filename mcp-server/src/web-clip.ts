@@ -1101,7 +1101,7 @@ export interface ClipApiLike {
   ): Promise<"created" | "skipped" | "updated">
   embedPage(path: string, projectId?: string, force?: boolean): Promise<unknown>
   createIngestJob(sourcePaths: string[], projectId?: string): Promise<{ job_id: string }>
-  /** sources/clips/ 目录普通文件名列表（hash 判重辅助，2026-12-04；失败由编排层降级）。 */
+  /** sources/clips/ 目录普通文件名列表（hash 判重辅助，2026-12-04；失败：自动通道降级并留痕、手工通道 fail-closed（dedupe_unavailable）——2026-12-05 评审 I-3）。 */
   listClipsDir(projectId?: string): Promise<string[]>
 }
 
@@ -1278,15 +1278,17 @@ async function commitExistingDup(
  * 3. 判重 api.getPage：存在 → clipped_at/by 原样保留不 bump（I5）+ status='already'；
  *    不存在 → now()/actor + status='created'
  * 4. sourceMd 组稿；changed（!existing || 内容差异）时才 writeSource + upsertPage
+ *    （手工通道另有覆盖阻断：既有抓取页不覆盖、只留痕）
  * 5. 嵌入：upsert='created' → embed(force=false)；'updated' → embed(force=true)
  *   （内容已变须 force，服务端已嵌未 force=405 语义）；'skipped' → 不嵌
  * 6. **恒 createIngestJob([sourcePath])**（I6：重复剪藏也入队——ingested_files 按
  *    路径+内容哈希现成短路，成功=近零成本 no-op、失败=自动重试，失败死局不存在）
  */
-/** commitClipInner 的返回：outcome + 是否 hash 判重重定向（重定向回执不带手工模式的 clipMode/bodyChars——落库的既有件不是本次手工正文，2026-12-05 评审 M-2）。 */
+/** commitClipInner 的返回：outcome + 是否 hash 判重重定向（重定向回执不带手工模式的 clipMode/bodyChars——落库的既有件不是本次手工正文，2026-12-05 评审 M-2）+ 是否覆盖阻断（既有抓取页保持不动、本次手工正文未落库，回执同样不带手工模式字段——2026-12-05 复查 Minor-1 同口径）。 */
 interface CommitResult {
   outcome: ClipOutcome
   redirected: boolean
+  blocked: boolean
 }
 
 /** 判重→组稿→changed 才写→嵌入桩→恒入队——orchestrateClip / orchestrateManualClip 共用的写链（方案步骤 2–6）。 */
@@ -1306,7 +1308,7 @@ async function commitClipInner(
     const dups = await listSameUrlClips(eff, fileName, normalized, clipMode)
     if (dups !== undefined && dups.length > 0) {
       const redirected = await commitExistingDup(eff, dups, normalized, article, actor, clipMode)
-      if (redirected !== null) return { outcome: redirected, redirected: true }
+      if (redirected !== null) return { outcome: redirected, redirected: true, blocked: false }
     }
   }
   let clippedAt: string
@@ -1358,7 +1360,7 @@ async function commitClipInner(
     outcome.prevClippedAt = prevClippedAt
     outcome.prevClippedBy = prevClippedBy
   }
-  return { outcome, redirected: false }
+  return { outcome, redirected: false, blocked: overwriteBlocked }
 }
 
 /** commitClipInner 的 outcome 视图（自动通道只用它）。 */
@@ -1383,8 +1385,9 @@ export async function orchestrateClip(url: string, actor: string, io?: WebClipIo
 
 /**
  * 手工正文直入编排（2026-11-29，评审残留根治 A 案；2026-12-01 收口 I-1/I-2/M3/M6）：正文由
- * 管理员粘贴/转码提供——验证码墙无法冷却解除时取回路径提不了正文，本函数跳过常驻的
- * 「取回→提取→入库」链，其余步骤 2–6 契约与 orchestrateClip 一致（判重保留 clipped_at/by、
+ * 管理员粘贴/转码提供——验证码墙无法冷却解除时取回路径提不了正文，本函数不走自动通道的完整
+ * 「取回→提取→入库」链（来源闸探针只判定可提取性、探到的内容不入库），其余步骤 2–6 契约与
+ * orchestrateClip 一致（判重保留 clipped_at/by、
  * changed 才写、恒入队；2026-12-04 起 hash 判重与自动通道同源），并在 frontmatter 与返回
  * 载荷显式标记 clip_mode: "manual"（I-1）。URL 校验与 fetchWithGuards 同口径（仅 http/https，
  * M3）；可见字符阈值微信 ≥200、非微信 ≥500（I-2）。
@@ -1458,13 +1461,15 @@ export async function orchestrateManualClip(
   // 放行留痕（2026-12-05 评审 I-2 / M-14）：放行码若全是 empty_content 才是常态，
   // 出现其他码即取回层有异常。
   console.error(`[web-clip] manual clip: probe ${probeCode ?? "unknown"}; manual body accepted (${normalized})`)
-  const { outcome, redirected } = await commitClipInner(
+  const { outcome, redirected, blocked } = await commitClipInner(
     eff,
     { title: cleanTitle, body: trimmedBody },
     normalized,
     actor,
     "manual",
   )
-  // 重定向回执不带手工模式字段（落库的既有件不是本次手工正文）
-  return redirected ? outcome : { ...outcome, bodyChars, clipMode: "manual" }
+  // 重定向（hash 判重命中既有件）与覆盖阻断（既有抓取页保持不动）都不落本次手工正文——
+  // 两种回执都不带手工模式字段（ClipOutcome.clipMode 契约 =「与落库 frontmatter 同源」；
+  // 2026-12-05 评审 M-2 / 复查 Minor-1）
+  return redirected || blocked ? outcome : { ...outcome, bodyChars, clipMode: "manual" }
 }

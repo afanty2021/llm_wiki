@@ -304,6 +304,27 @@ test("hash 判重·自动取回：正文变了 → 就地更新既有件（标�
   assert.doesNotMatch(written, /clip_mode/, "抓取正文不带手工标记")
 })
 
+test("hash 判重·自动取回：既有件是 manual 页且正文变了 → 就地更新（真实抓取为准），重写后的 md 不带 clip_mode（2026-12-05 复查 Minor-2：declare 该非对称语义并钉）", async () => {
+  const title = "手工粘贴的文章"
+  const manualDup = `手工粘贴的文章-${WX_HASH}.md`
+  const oldManual = buildSourceMarkdown({
+    title,
+    url: WX_NORMALIZED,
+    clippedAt: "2026-11-30T13:49:00.000Z",
+    clippedBy: "王老师",
+    body: LONG_PARA,
+    clipMode: "manual",
+  })
+  const { api, calls } = fakeApi({ [`clips/${manualDup}`]: oldManual }, [manualDup])
+  const io = fakeIo(api, async () => fetchResult(articleHtml(title, LONG_PARA)))
+  const outcome = await orchestrateClip(WX_URL, "李老师", io)
+  assert.equal(outcome.status, "already")
+  assert.equal(outcome.pagePath, `clips/${manualDup}`)
+  assert.deepEqual(calls.writeSource, [`sources/clips/${manualDup}`], "自动通道可就地更新既有 manual 页（真实抓取为准——与「手工不覆盖抓取页」非对称，有意为之）")
+  assert.doesNotMatch(calls.writeBodies[0]!, /clip_mode/, "重写后的内容已是自动抓取正文，手工标记随之移除")
+  assert.match(calls.writeBodies[0]!, /clipped_by: "王老师"/, "收藏人/时刻仍沿用既有页")
+})
+
 test("hash 判重·同名既有件走原路径判重（不重复重定向）", async () => {
   const fileName = `手工粘贴的文章-${WX_HASH}.md`
   // 既有件内容与新组稿逐字节一致（同 body + clip_mode: manual）→ changed=false 才是真「零写入」
@@ -471,6 +492,8 @@ test("I-1·手工 body + 同标题既有抓取页（无 clip_mode）→ already�
     assert.equal(outcome.status, "already")
     assert.equal(outcome.prevClippedBy, "王老师")
     assert.equal(outcome.prevClippedAt, "2026-11-30T13:49:00.000Z")
+    assert.equal(outcome.clipMode, undefined, "覆盖阻断路径不落本次手工正文，回执不带 clipMode（复查 Minor-1：与落库 frontmatter 同源）")
+    assert.equal(outcome.bodyChars, undefined, "同上：bodyChars 亦不带")
   })
   assert.equal(calls.writeSource.length, 0, "手工正文不得覆盖既有抓取件")
   assert.equal(calls.upsertPage.length, 0)

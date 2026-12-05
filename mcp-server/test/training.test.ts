@@ -5,7 +5,7 @@ import path from "node:path"
 import { test } from "node:test"
 
 import { LlmWikiApiClient, resolveApiForm } from "../src/api-client.js"
-import { TeacherCredentialStore, ToolArgumentError, createSrcServerHandlers, formatSearchResults, joinTLink, trainingToolDefinitions } from "../src/training.js"
+import { TeacherCredentialStore, ToolArgumentError, createSrcServerHandlers, defaultManualClipIo, formatSearchResults, joinTLink, manualProbeHtml, manualProbeOptions, trainingToolDefinitions } from "../src/training.js"
 import { assertSrcServerEnv, buildTools } from "../src/index.js"
 import { CLIP_SNIPPET_UNTRUSTED_NOTICE, WebClipError, type ClipOutcome } from "../src/web-clip.js"
 
@@ -1788,6 +1788,14 @@ test("web_clip·工具描述（manual 开启态）与来源闸后的行为一致
   }
   const body = (tool.inputSchema.properties as Record<string, { description?: string }>).body
   assert.ok(body?.description?.includes("不得由助手自行撰写或改写"), "body 参数描述须明示不得自撰")
+})
+
+test("web_clip·生产装配：defaultManualClipIo 注入 probeHtml 且接 manualProbeHtml、探针预算独立 20s（2026-12-05 复查 Minor-3：原先删 probeHtml 注入行套件仍绿，盲区在此闭合）", () => {
+  const io = defaultManualClipIo("916", "token-under-test")
+  assert.equal(io.projectId, "916")
+  assert.equal(io.probeHtml, manualProbeHtml, "probeHtml 必须接 manualProbeHtml——探针独立预算的装配事实（删掉注入行 / 改接别的取回即红）")
+  assert.notEqual(io.fetchHtml, io.probeHtml, "探针不得复用 fetchHtml 的常规预算")
+  assert.deepEqual(manualProbeOptions(), { totalBudgetMs: 20000 }, "探针预算 = MANUAL_PROBE_BUDGET_MS(20s)，不得吃满自动通道 60s（评审 M-3）")
 })
 
 test("web_clip·关闭态（lt-tutor profile）：fetch 撞 empty_content / 未知码不得指路「把正文复制发我」（2026-12-02 R2 M-A1）", async () => {
