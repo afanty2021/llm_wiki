@@ -6,6 +6,7 @@ use serde::Deserialize;
 use crate::{AppState, AppError};
 use crate::middleware::project_guard::check_project_access;
 use crate::services::search::{self, SearchResponse, DEFAULT_RESULTS, MAX_RESULTS};
+use crate::services::query_log;
 
 #[derive(Deserialize)]
 pub struct SearchQueryParams {
@@ -28,7 +29,7 @@ pub async fn search_handler(
     headers: axum::http::HeaderMap,
     Query(params): Query<SearchQueryParams>,
 ) -> Result<Json<SearchResponse>, AppError> {
-    check_project_access(&state, &headers, params.project_id).await?;
+    let (user_id, _team_id) = check_project_access(&state, &headers, params.project_id).await?;
     if params.query.trim().is_empty() {
         return Err(AppError::ValidationError("query is required".into()));
     }
@@ -52,6 +53,7 @@ pub async fn search_handler(
     };
     let provider_ref: Option<&dyn crate::services::llm_stream::StreamChatProvider> =
         provider_box.as_deref();
+    let started = std::time::Instant::now();
     let resp = search::hybrid_search(
         &state.db,
         &*state.vector_store,
@@ -64,5 +66,22 @@ pub async fn search_handler(
         provider_ref,
     )
     .await?;
+    // 查询日志（L3）：best-effort 异步落一行，不改变上面的响应。
+    query_log::record(
+        state.db.clone(),
+        query_log::build_entry(
+            query_log::SearchLogMeta {
+                project_id: params.project_id,
+                user_id,
+                rerank_requested: params.rerank != Some(false),
+                limit,
+                latency_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            },
+            query_log::classify_client(&headers),
+            query_log::user_agent(&headers),
+            &params.query,
+            &resp,
+        ),
+    );
     Ok(Json(resp))
 }
