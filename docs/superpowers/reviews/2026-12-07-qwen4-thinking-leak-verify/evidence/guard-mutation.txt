@@ -1,0 +1,31 @@
+Guard regression test: green run + mutation run (2026-12-07 20:3x)
+
+File: tests/agent/test_echoed_reasoning_response.py (introduced in a766fe63a8)
+Guard: agent/turn_response_intake.py::_repeats_reasoning + call site in normalize_model_response
+
+[green] canonical runner, managed test env:
+  HERMES_PYTHON=.../test-environment/gen-b7c1fb86…/venv/bin/python
+  bash scripts/run_tests.sh tests/agent/test_echoed_reasoning_response.py
+  -> "3 tests passed, 0 failed" (2 param cases + 1 no-harm case; ~2.7s)
+
+[mutation] throwaway copy of HEAD (git archive), single change:
+  removed the two call-site lines
+      if _repeats_reasoning(agent, assistant_message):
+          assistant_message.content = ""
+  rerun same file:
+  -> "2 failed, 1 passed"
+     FAILED ...test_answer_repeating_reasoning_takes_the_recovery_ladder[reasoning_content]
+     FAILED ...test_answer_repeating_reasoning_takes_the_recovery_ladder[reasoning]
+     assertion: final_response == 'Let me compa…ter></invoke>'  (monologue delivered as the
+     final reply — incident reproduced at agent level), expected the real answer.
+  mutation copy deleted after the run; production checkout untouched (git status clean).
+
+Also verified around the guard:
+- comparison happens BEFORE storage-boundary stripping: replay duplicate sample shows
+  wire-level content==reasoning (583 chars) with stray closers present on both sides;
+  Hermes strips </function></tool_call> later (_assistant_content_for_storage ->
+  agent._strip_think_blocks), so the guard sees the unstripped, identical pair.
+- no re-entry path: 'answer_in_reasoning' capability not enabled in main/lt-tutor configs;
+  gateway streaming delivery disabled in all three profiles (delivery happens after the
+  turn completes, guard runs at intake).
+- terminal state of the recovery ladder is "(empty)" (reasoning never delivered as text).

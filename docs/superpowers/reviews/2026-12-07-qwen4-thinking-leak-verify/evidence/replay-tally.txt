@@ -1,0 +1,28 @@
+Independent re-tally of sess_222e9f76's three replay groups (2026-12-07 20:2x).
+Source: /private/tmp/omlx-leak-replay/out/{baseline,conflict,off_none}.jsonl (streaming replays
+rebuilt from Hermes state.db: pinned system prompt + full tools array + reasoning carriers).
+Recounted by the verification session from raw JSONL, not from the reporting session's summary.
+
+== baseline (enable_thinking=false only): total=18 leak=12 tool=6
+   leak classes: {'tool_calls': 9, 'answer': 3} | reopened_think: 0/12
+   tool classes: {'tool_calls': 6} | reopened_think: 0/6
+   truncated: 0 | finish reasons: ['stop', 'tool_calls']
+
+== conflict (false + reasoning_effort=high, pre-fix production wire): total=15 leak=12 tool=3
+   leak classes: {'tool_calls': 8, 'think_then_answer': 3, 'reasoning_only': 1} | reopened: 12/12
+   tool classes: {'duplicate': 1, 'reasoning_only': 2} | reopened: 3/3
+   truncated: 3 | finish reasons: ['length', 'stop', 'tool_calls']
+   near-duplicate sample: turn=22881 class=duplicate content=583 reasoning=583
+      closers in content=True closers in reasoning=True fn/tc closers in both=True
+      content.strip()==reasoning.strip()=True finish_reason=stop
+      (wire-level verbatim duplication incl. stray closing tags -> the intake guard's
+       comparison target exists BEFORE Hermes strips closers at the storage boundary)
+
+== off_none (false + reasoning_effort=none, post-fix wire): total=7 leak=4 tool=3
+   leak classes: {'tool_calls': 3, 'answer': 1} | reopened: 0/4
+   tool classes: {'tool_calls': 3}
+   truncated: 0 | finish reasons: ['stop', 'tool_calls']
+
+Numbers match the reporting session's claims item for item.
+Rebuild fidelity: replay prompt_tokens vs incident omlx server.log prompt counts differ by a
+constant ~586 tokens (the cover image's vision tokens) on all four rebuilt turns.

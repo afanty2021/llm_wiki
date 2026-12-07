@@ -1,0 +1,23 @@
+Live three-combo reproduction against omlx 8001 (Qwen4-35B-A3B-4bit), 2026-12-07 ~20:18
+Structural counts only (reasoning_chars = len of reasoning_content/reasoning carrier).
+Request: small planning prompt + system with tools note; body carries enable_thinking:false in ALL combos.
+
+combo A: enable_thinking=false only
+   reasoning_chars=0 content_chars=928 finish=stop completion_tokens=206 secs=9.6
+
+combo B: enable_thinking=false + reasoning_effort=high   <- Hermes fallback wire before the fix
+   reasoning_chars=863 content_chars=718 finish=stop completion_tokens=372 secs=4.8
+
+combo C: enable_thinking=false + reasoning_effort=none   <- Hermes fallback wire after the fix
+   reasoning_chars=0 content_chars=1025 finish=stop completion_tokens=243 secs=2.9
+
+Code anchors (verified this session):
+- Hermes custom profile: plugins/model-providers/custom/__init__.py:71-84
+  {'enabled': True, 'effort': 'high'} -> top-level reasoning_effort:"high" unconditionally
+  {'enabled': False} -> top-level reasoning_effort:"none"
+- omlx qwen4_moe: omlx/engine/vlm.py:379-396 _apply_qwen4_moe_reasoning_mode
+  string reasoning_effort -> pop("enable_thinking") (comment: Qwen4ChatEncoder rejects
+  enable_thinking alongside a differing reasoning_effort); entered local tree via
+  upstream 8b153658 (PR #5953, 12-05); 8001 process started 12-06 08:44 already contains it.
+- Replay tooling from sess_222e9f76 also reproduced the same contrast at full turn fidelity:
+  baseline(false only) 18/18 clean; conflict(+high) 15/15 thinking-on; off_none(+none) 7/7 clean.
