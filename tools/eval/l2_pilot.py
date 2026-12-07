@@ -385,19 +385,26 @@ def paired(rows, arms, seed=0, n_boot=10000):
 
 
 def blind_sheet(recs, rows, out, arms, seed=614):
-    """盲审表：只放 BLIND 里凑得齐的两臂（有整页线就是 R 对 WF），逐条打乱，不带臂标记。"""
+    """盲审表：只放 BLIND 里凑得齐的两臂（有整页线就是 R 对 WF），逐条打乱，不带臂标记。
+
+    每条给盲审员看的材料与判分模型看到的是同一份（问题 / 参考要点 / 期望行为 / 评分规则），
+    少的只有臂标记、被引资料与机器判定。评分规则就是题集的 notes——定位题、张力题、未覆盖题的
+    附加口径写在这里，漏掉会让盲审与机器判分口径不一。
+    """
     pick = BLIND if all(a in arms for a in BLIND) else ("R", "W")
     items = [(x, next(r for r in recs if r["id"] == x["id"])) for x in rows if x["arm"] in pick]
     random.Random(seed).shuffle(items)
     key, L = {}, ["# 盲审表", "",
                   "> 每条独立评分，不要回头对照。评分填：`对` / `部分对` / `错` / `该答未答` / `不该答却答`，可加一句理由。",
-                  "> 看不到它来自哪条管线、也看不到被引的资料——评的是「这个回答给老师看行不行」。", ""]
+                  "> 每条的材料（问题 / 参考要点 / 期望行为 / 评分规则）与机器判分看到的相同；"
+                  "看不到它来自哪条管线、也看不到被引的资料——评的是「这个回答给老师看行不行」。", ""]
     for i, (x, rec) in enumerate(items, 1):
         bid = f"A{i:03d}"
         key[bid] = {"id": x["id"], "arm": x["arm"], "judge": x["accuracy"]["verdict"]}
         kp = "\n".join(f"- {k}" for k in rec["key_points"]) or "- （知识库应答不了）"
         L += [f"## {bid}", f"**问题**：{rec['question']}", "", "**参考要点**", kp, "",
-              f"**期望行为**：{EXPECT_ZH[expect_of(rec)]}", "", f"**回答**：", "", x["answer"].strip(), "",
+              f"**期望行为**：{EXPECT_ZH[expect_of(rec)]}", f"**评分规则**：{rec.get('notes') or '无'}", "",
+              f"**回答**：", "", x["answer"].strip(), "",
               "评分：", "", "理由（可选）：", "", "---", ""]
     c.save_json(os.path.join(out, "blind_key.json"), key)
     open(os.path.join(out, "blind_review.md"), "w", encoding="utf-8").write("\n".join(L))
