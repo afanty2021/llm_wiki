@@ -2,6 +2,26 @@
 
 ## 📋变更记录 (Changelog)
 
+### 2026-12-08（下午） - P1 收口批：eval harness 小修批（M-11…M-20）+ 离线核对成钉（M-17）+ 文档补账（M-22/23/25/26）
+- ✅ **harness 小修批**（12-07 评审 Minor，`tools/eval/`，本笔）：**M-11** `EVAL_INDEX_DIR` 启动即断言在 `~/kb-eval/index` 之下（指错即整删产物的触发面封死）+ 索引重建先判剩余时间后 `rm -rf`（原来是先删后判，白删）；**M-12** `psql()` 的 docker exec 加 `-e PGOPTIONS=-c default_transaction_read_only=on` 会话级只读兜底——语句黑名单挡不住的函数式写入（nextval/lo_import/set_config/lo_export/pg_read_file）由 PG 会话拒；**M-13** 夜间入口启动读 `night.pid.json`（此前只写不读），pid 活着拒绝二跑（并发跑会以 w+ 同撞 emb.npy）；**M-14** `blind_tally.norm()` 兜底改 `norm_verdict(头词)` + 头词切分补句读/破折号——带说明的中文判分别名（「部分正确：要点覆盖约一半」等）此前整串喂别名表认不出、整批回收被退回；**M-15** 正式 L2 沿用上一轮 `--reuse` 前比对旧 run meta.json 的 KB 指纹 / 索引建成时间 / 模型与 thinking，对不上不带 `--reuse` 全部现跑（防「新抬头印新指纹、记录是旧上下文回放」）；**M-18** 墙钟截止 `--deadline-at` 传入 `l2_pilot`，每 (题, 臂) 开跑前查（原时间闸只在阶段之间，L2 内部只受调用预算约束）；**M-19** 冒烟预算 12→30（三臂名义 9 / 最坏 27，注释同步改三臂）、冒烟失败只记状态不阻断正式 L2（正式跑自带完整预算与逐条错误面，次晚自愈）；**M-20** 批准门扩围：L2 冒烟也走批准门（草稿题集同样花判分调用）、`l2_pilot` 手工直调缺有效批准标记即拒（`--allow-unapproved` 显式豁免）、`APPROVED` 标记支持可选 `until` 截止日期（过期视同未批准；既有标记未设 until，是否设由所有者定）。
+- ✅ **M-17**：离线核对落成 `tools/eval/test_offline_checks.py`（零 LLM；唯一外呼 = psql `SELECT 1`）——psql 只读闸三例 + 正控、norm 表上五说法 / 带说明判分别名 / 负控、Cohen's κ 手算用例（部分一致 4/5 · κ=0.8−0.24/0.76、全一致 κ=1、空集 nan）、`approved_file()` 的 sha/until 语义；`python3 tools/eval/test_offline_checks.py` 一键复跑，10/10 过。
+- 📄 **M-22 补账**：12-06/07 五笔提交的 CHANGELOG 条目见下节；12-08 上午两笔（`d46a3199` / `fd8068ff`）与本笔一并记账。
+- 📄 **M-23**：CLAUDE.md 四处缺口补齐（服务端条补 `search_query_logs` 入口；约束 2 补带新迁移的手工部署顺序与集成测试 `--ignored` 用例会写 live PG 一行的知情；约束 6 补「进公开仓一律合成标识」；新增约束 11 Qwen4 思考泄漏修复的「恢复主配置后必须复查」条款）；头部 Last Updated → 12-08。
+- 📄 **M-25/M-26（跨仓）**：Hermes fork `docs/ops-cron-memory-knobs.md`、TDBAM `docs/ops-capture-policy-and-timeouts.md` 各一页运维文档（cron 三件套 / 捕获策略 fail-open / 预取塑形常数 / llm.timeoutMs 管 L1+L2+L3），并写入「回归钉与变异验证的变异清单随提交或评审目录归档（可复跑）」惯例（M-26）。
+- 🌙 **今晚 23:53 夜间批不受损**：`--dry-run` 预检通过（批准标记有效）；各阶段幂等跳过逻辑未动；pid 锁对已退进程直接放行。
+
+### 2026-12-08（上午） - 评审处置批：D2 评测凭证专用账号 + D6 样板裁剪三道门（12-07 评审 I-2 / M-24）
+- ✅ **D2（`d46a3199`，I-2）**：`tools/eval/common.py::token()` 缺 `WIKI_TOKEN` 改走 `~/kb-eval/auth.json`（专用评测账号 **svc-eval**，0600）登录，缺凭证**硬停**——退役静默回落 `wiki-cleanup.py::login_default()`（共享工具账号 svc-transcriber，无人值守三晚积 36 行未吊销 `refresh_tokens`，12-08 已清账并备份 ~/kb-dumps/eval-auth-20261208/）；common.py 头注与 run_night.py 口径改实话（评测登录会落令牌行、LLM 与生产共用 ZAI_API_KEY 同一 5 小时额度窗）；CLAUDE.md 新增硬约束 10。svc-eval 建号（users + team 916 member，bcrypt 同格式）与登录链 200 已实证。
+- ✅ **D6（`fd8068ff`，M-24/D6）**：SKILL.md 第 61 行「郑新民简介样板段剪藏后裁剪」从常设指令降为指针，细则与**三道门**（所有者在场 / 裁前核对确为样板 / 经 API 改正文以触发重嵌——`put_page` 乐观锁写截断全文，src-server `update_page` 对新正文自动重嵌）迁 `references/author-bio-trim.md`；退役 12-05 首例的裸 SQL 直改 wiki_pages/embeddings 路径（会留陈旧向量）。已双份 cp 部署 live 并 `diff -rq` 验证。
+- 🔧 同批（另一仓）：Hermes `573e3a7fdd`（I-1 端到端 4 例 + scheduler 探测丢弃 WARN + I-3 夹具换合成名）、TDBAM `687a6c5`（D5 L1 继承 llm.timeoutMs + I-3 夹具换合成名）——两 fork 的 CHANGELOG/文档在各自仓内。
+
+### 2026-12-07 - 评测 harness / 查询日志 / 盲审回收 / 技能与核实报告五笔（补账，12-08 评审 M-22）
+- ✅ **`a62c8c68` 检索查询日志 `search_query_logs`（迁移 022）**：`/api/v1/search` 路由层 best-effort 异步落一行——query / 调用方标签（`X-Wiki-Client` 头）/ 命中数 / 前几条结果 / 延迟；评测流量据此以 `X-Wiki-Client: eval` 排除。**上线**：二进制 12-06 23:19 起 live（提交 12-07 09:54 补——部署先于提交约 10.6 小时，期间 harness 对未提交代码跑过；表内 170 行与访问日志 170 请求双向零缺口）。**已知边界**：只记成功请求、延迟不含 provider 解析、无保留/清理策略、每请求一个写入无背压（评审 Info 4）。
+- ✅ **`4637d899` 「检索原文 vs 查 wiki」双管线评测 harness（tools/eval，Python）**：同一批题走 R 原文索引 / W 等预算页头 / WF 整页三臂作答，裁判模型判准确度、引用核验回原文、算单次成本；夜间入口 `run_night.py`（23:53 槽位、幂等、L2 需批准）。**上线**：12-07 00:15 经夜间入口跑完正式 L2（51 分钟）、07:13 带 `--reuse` 复跑。**已知边界**：提交信息与两处文档串写的「全程只读、不写 PG」在缺省令牌路径不实且与生产共用 LLM 钥/额度窗未披露（评审 I-2，12-08 已处置）；其余 Minor 见评审报告（M-11…M-20，12-08 P1 批全修）。
+- ✅ **`c7736a7f` 盲审回收工具 `blind_tally.py` + 盲审表补「评分规则」列**：回收校验 / 对回 blind_key / 与机器判分的一致率（κ）/ 填表；盲审员所见字段与判分模型对齐。**已知边界**：`norm()` 对带说明的中文判分别名认不出整批退回（评审 M-14，12-08 P1 批修复并成钉）。
+- ✅ **`05b178d9` SKILL 第 61 行「作者固定样板段剪藏后裁剪」**：郑新民教授文末固定简介段（自「一一一一」分隔符起）属 boilerplate，剪藏后裁剪的规则回仓（live 12-05 起先行）。**已知边界**：评审 M-24 指出常设指令固化直写生产库且无裁前核对（12-08 D6 迁 `references/author-bio-trim.md` 三道门收口，`fd8068ff`）。
+- ✅ **`386a61e4` Qwen4 思考泄漏修复独立核实报告**：根因订正确认（Hermes 回落同发顶层 `reasoning_effort:high`，omlx qwen4_moe 见字符串 effort 即丢 `enable_thinking`，思考从未关过；泄漏出口 = omlx `ThinkingParser.finish()` 恢复分支）；两层修复（主配置 `agent.reasoning_overrides{Qwen4: none}` + 守卫 `a766fe63a8`）全绿，回放三组数字独立重算吻合。**已知边界**：验证点 = 下次真实回落出 `reasoning_config resolved: {'enabled': False}`（尚未经真实回落行使）；决定性修复在 live 主配置里不入仓，恢复主配置后必须复查（CLAUDE.md 约束 11）。
+
 ### 2026-12-05（下午·续） - 复查席挂账清账批：Minor-10/11 + 探针预算传递一跳披露钉
 - ✅ **Minor-10**：`teacher_tutor_web_clip` 关闭态 description 去掉「可以把正文复制发我」尾句（与 M-A1 关闭态文案相抵——lt-tutor 形态 schema 无 title/body，粘贴指引是引向收不了的通道）→ 改「如实告知提不了正文 + 请换一篇公开可读链接 + 本工具不收粘贴正文」；关闭态 description 新钉两断言（禁「复制发我」、须含「换一篇公开可读」）。
 - ✅ **Minor-11**：`clip-pollution-rollback.md` 门 1 补「所有者本人」可操作判据（二选一）：企微会话 = 发起者 `wecom_userid` 是所有者的**管理员账户 `HuangZhengBo`**（走主 profile）；本地终端会话 = 所有者第一人称明确下令（cron/oneshot 自动回合不算「所有者在场」）。**教师号一律不算，含 `ggtms`**（所有者自测教师侧体验的教师号，走 lt-tutor profile——初版误把 ggtms 当授权身份，同日所有者纠错订正）。
