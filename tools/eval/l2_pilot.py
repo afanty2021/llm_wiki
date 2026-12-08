@@ -230,7 +230,7 @@ def reuse_from(old, recs, arms, out):
     return info
 
 
-def run(questions, out, arms, limit, reuse=None):
+def run(questions, out, arms, limit, reuse=None, deadline_at=None):
     os.makedirs(out, exist_ok=True)
     recs = c.load_json(questions)[:limit or None]
     idx = R.RawIndex()
@@ -241,7 +241,7 @@ def run(questions, out, arms, limit, reuse=None):
             "answer_model": c.ANSWER_MODEL, "judge_model": c.JUDGE_MODEL, "thinking": c.THINKING,
             "index_built_at": idx.meta.get("built_at"), "kb": c.kb_fingerprint(), "context": {a: ARM_NOTE[a] for a in arms},
             "r_top_k": R.R_TOP_K, "w_limit": R.W_LIMIT, "max_llm_calls": c.MAX_LLM_CALLS, "reused": reused,
-            "started_at": c.now()}
+            "deadline_at": deadline_at, "started_at": c.now()}
     c.save_json(os.path.join(out, "meta.json"), meta)
     ret_p, ans_p, jd_p = (os.path.join(out, f) for f in ("retrieval.jsonl", "answers.jsonl", "judge.jsonl"))
     done = {(j["id"], j["arm"]) for j in c.read_jsonl(jd_p)} if os.path.isfile(jd_p) else set()
@@ -251,6 +251,11 @@ def run(questions, out, arms, limit, reuse=None):
         for arm in arms:
             if (rec["id"], arm) in done:
                 continue
+            # 墙钟截止（12-08 评审 M-18：夜里入口的时间闸原来只在阶段之间查，L2 内部只受
+            # 调用预算约束——最长的阶段恰恰是它）。每个 (题, 臂) 开跑前查一次，断点保留。
+            if deadline_at and time.time() >= deadline_at:
+                stop = "墙钟截止（--deadline-at）"
+                break
             try:
                 ret = retrieve_cached(rec, arm, idx, ret_p)
                 row = {"id": rec["id"], "arm": arm}
@@ -451,14 +456,25 @@ def main():
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--arms", default=",".join(ARMS))
     ap.add_argument("--reuse", default=None, help="旧 run 目录：题目没变的 (题, 臂) 直接搬记录，不重复调用模型")
+    ap.add_argument("--deadline-at", type=float, default=None, help="墙钟截止（epoch 秒）；到点停机保留断点")
     ap.add_argument("--report-only", action="store_true")
+    ap.add_argument("--allow-unapproved", action="store_true",
+                    help="跳过批准门（12-08 评审 M-20：L2 的判分调用只应花在批准过的题集上；手工试跑才用）")
     a = ap.parse_args()
     if a.report_only:
         report(a.target)
         return 0
+    # 批准门（12-08 评审 M-20）：手工直调此前没有任何门，冒烟用草稿题集也会花判分调用。
+    ap_file = c.approved_file()
+    if not a.allow_unapproved:
+        if not ap_file:
+            sys.exit("题集未批准（~/kb-eval/questions/APPROVED 缺失/失效/过期）——L2 会花判分模型调用，"
+                     "不经批准不跑；确要手工试跑加 --allow-unapproved。")
+        if os.path.abspath(a.target) != os.path.abspath(ap_file):
+            sys.exit(f"目标不是批准版题集（批准版={ap_file}）；确要跑别的题集加 --allow-unapproved。")
     arms = tuple(x.strip() for x in a.arms.split(",") if x.strip() in ARMS)
     out = a.out or os.path.join(c.HOME, "runs", "l2-" + time.strftime("%Y%m%d-%H%M%S"))
-    return run(a.target, out, arms, a.limit, a.reuse)
+    return run(a.target, out, arms, a.limit, a.reuse, a.deadline_at)
 
 
 if __name__ == "__main__":

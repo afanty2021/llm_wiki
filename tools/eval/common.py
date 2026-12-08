@@ -25,7 +25,10 @@ CHUNK_SIZE, CHUNK_OVERLAP = 384, 64
 CLIENT_TAG = "eval"
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 WRITE_RE = re.compile(r"\b(insert|update|delete|drop|alter|create|truncate|grant|copy|vacuum|reindex)\b", re.I)
-PSQL = ["docker", "exec", "-i", "src-server-postgres-1", "psql", "-U", "llmwiki", "-d", "llmwiki",
+# 会话级只读兜底（12-08 评审 M-12）：语句黑名单挡不住函数式写入（nextval / txid_current /
+# lo_import / set_config / lo_export / pg_read_file），PG 会话的 read_only 一律拒。
+PSQL = ["docker", "exec", "-i", "-e", "PGOPTIONS=-c default_transaction_read_only=on",
+        "src-server-postgres-1", "psql", "-U", "llmwiki", "-d", "llmwiki",
         "-At", "-F", "\t", "-v", "ON_ERROR_STOP=1"]
 
 _token = None
@@ -130,7 +133,8 @@ def embed(texts, timeout=300, retries=4):
 
 
 def psql(sql):
-    """只读 SQL（调用方自律：只写 SELECT）。返回按行切分、按 \t 切分的二维表。"""
+    """只读 SQL（调用方自律：只写 SELECT；PG 会话另带 default_transaction_read_only 兜底）。
+    返回按行切分、按 \t 切分的二维表。"""
     head = sql.lstrip().upper()
     # 只允许只读语句：SELECT 或 WITH … SELECT；带任何写关键字的（含数据修改 CTE）一律拒绝
     if not (head.startswith("SELECT") or head.startswith("WITH")) or WRITE_RE.search(sql):
@@ -139,6 +143,19 @@ def psql(sql):
     if run.returncode != 0:
         raise RuntimeError(f"psql 失败: {run.stderr.decode().strip()[:400]}")
     return [ln.split("\t") for ln in run.stdout.decode().splitlines() if ln]
+
+
+def approved_file():
+    """批准标记（~/kb-eval/questions/APPROVED：{"file", "sha", "until"?}）。
+    文件在、哈希对、可选的 until（ISO 日期）未过 → 返回批准版题集路径，否则 None。
+    until 过期视同未批准（12-08 评审 M-20：批准要有截止时间的语义支持）。"""
+    ap = load_json(os.path.join(HOME, "questions", "APPROVED"))
+    if not ap:
+        return None
+    if ap.get("until") and str(ap["until"]) < time.strftime("%Y-%m-%d"):
+        return None
+    f = ap.get("file", "")
+    return f if os.path.isfile(f) and sha_file(f) == ap.get("sha") else None
 
 
 def kb_fingerprint():

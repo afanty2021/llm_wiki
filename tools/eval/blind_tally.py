@@ -30,17 +30,20 @@ ANCHOR = "\n评分：\n\n理由（可选）：\n"
 
 
 def norm(score):
-    """评分说法归一：整串、冒号 / 括号 / 空白前的头一个词先按表上的五个说法对，再走判分模型的别名表。"""
+    """评分说法归一：整串与「分隔符前的头一个词」先按表上的五个说法对，再走判分模型的
+    别名表——兜底用**头一个词**（12-08 评审 M-14：整串喂给别名表，带说明的中文同义说法如
+    「部分正确：要点覆盖约一半」认不出，整批回收被退回补）。头词切分含空白 / 括号 / 冒号 /
+    句读 / 破折号。"""
     if not isinstance(score, str):
         return None
     strip = lambda s: re.sub(r"[\s。．.，,!！\"'“”]+", "", s).lower()
-    head = re.split(r"[\s（(:：]", score.strip())[0]
+    head = re.split(r"[\s（(:：。．,，!！—-]+", score.strip())[0]
     for cand in (strip(score), strip(head)):
         if cand in LABELS:
             return LABELS[cand]
         if cand in L.VERDICTS:
             return cand
-    return L.norm_verdict(score)
+    return L.norm_verdict(head)
 
 
 def load_items(path):

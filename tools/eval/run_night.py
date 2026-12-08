@@ -52,10 +52,7 @@ def stage(log, script, args=(), env=None):
 
 
 def approved_questions():
-    ap = c.load_json(os.path.join(QDIR, "APPROVED"))
-    if ap and os.path.isfile(ap.get("file", "")) and c.sha_file(ap["file"]) == ap.get("sha"):
-        return ap["file"]
-    return None
+    return c.approved_file()
 
 
 def latest_verified():
@@ -83,6 +80,13 @@ def main():
     ap.add_argument("--wait", action="store_true", help=argparse.SUPPRESS)
     a = ap.parse_args()
     log = Log()
+    # EVAL_INDEX_DIR 指错即整删目录（重建先 rm -rf）——索引产物只允许落 ~/kb-eval/index 之下
+    # （12-08 评审 M-11：L2 run 目录的 meta.json 没有 raw_fingerprint 键，指错一次全没）。
+    idx_root = os.path.realpath(os.path.join(c.HOME, "index"))
+    idx_real = os.path.realpath(IDX)
+    if idx_real != idx_root and not idx_real.startswith(idx_root + os.sep):
+        log(f"EVAL_INDEX_DIR={IDX} 不在 {idx_root} 之下——拒绝启动（指纹变化会整删该目录）")
+        return 1
     t_end = time.time() + a.deadline_minutes * 60
     left = lambda: int((t_end - time.time()) / 60)
     state = c.load_json(STATE, {})
@@ -108,17 +112,20 @@ def main():
     elif meta.get("complete") and meta.get("raw_fingerprint", {}).get("sha") == raw_now["sha"]:
         log(f"索引已是最新（{meta['chunks']} 块，建于 {meta['built_at']}），跳过")
     else:
-        if meta and not a.dry_run and meta.get("raw_fingerprint", {}).get("sha") != raw_now["sha"]:
-            log("原文层指纹变了，重建索引")
-            subprocess.run(["rm", "-rf", IDX], check=True)
+        stale = bool(meta) and meta.get("raw_fingerprint", {}).get("sha") != raw_now["sha"]
         if left() < NEED_MIN["index"]:
             log(f"剩余 {left()} 分钟不够建索引，停")
             rc_all = 1
-        elif stage(log, "build_raw_index.py") != 0:
-            log("建索引失败，后续阶段停")
-            rc_all = 1
         else:
-            done.append("index")
+            # 先判时间、再删（12-08 评审 M-11：rm -rf 之后才看剩余时间，删完才停=白删）。
+            if stale:
+                log("原文层指纹变了，重建索引")
+                subprocess.run(["rm", "-rf", IDX], check=True)
+            if stage(log, "build_raw_index.py") != 0:
+                log("建索引失败，后续阶段停")
+                rc_all = 1
+            else:
+                done.append("index")
     have_index = c.load_json(os.path.join(IDX, "meta.json"), {}).get("complete", False)
 
     q = latest_verified()
@@ -142,22 +149,28 @@ def main():
     elif not q:
         log("没有已核验的题集，L1 跳过")
 
-    # L2 冒烟（1 题 × 2 臂 ≈ 6 次调用）：用草稿题集走通全链路，产物只作自检、不作结果——
-    # 这样首次正式跑批（需批准）不会在无人值守时才暴露问题。EVAL_NIGHT_SMOKE_L2=0 关闭。
-    if have_index and not rc_all and q and os.environ.get("EVAL_NIGHT_SMOKE_L2", "1") == "1" \
+    # L2 冒烟（1 题 × 3 臂：名义 9 次、最坏 27 次——预算给 30；12-08 评审 M-19/M-20）：
+    # 用批准版题集走通全链路，产物只作自检、不作结果——首次正式跑批（需批准）不在无人值守时
+    # 才暴露问题。冒烟也走批准门（草稿题集同样花判分模型调用）；失败只记状态不阻断正式 L2
+    # （正式跑自带完整预算与逐条错误面，次晚冒烟自愈）。EVAL_NIGHT_SMOKE_L2=0 关闭。
+    approved_smoke = approved_questions()
+    if have_index and not rc_all and os.environ.get("EVAL_NIGHT_SMOKE_L2", "1") == "1" \
             and not state.get("l2_smoke", {}).get("ok") and os.path.isfile(os.path.join(HERE, "l2_pilot.py")):
-        if left() < NEED_MIN["l1"]:
+        if not approved_smoke:
+            log("题集未批准，L2 冒烟不跑（冒烟同样走批准门）")
+        elif left() < NEED_MIN["l1"]:
             log(f"剩余 {left()} 分钟不够跑 L2 冒烟，停")
             rc_all = 1
         else:
             out = os.path.join(c.HOME, "runs", "l2-smoke-" + time.strftime("%Y%m%d-%H%M%S"))
-            ok = stage(log, "l2_pilot.py", [q, "--out", out, "--limit", "1"], env={"EVAL_MAX_LLM_CALLS": "12"}) == 0
+            ok = stage(log, "l2_pilot.py", [approved_smoke, "--out", out, "--limit", "1"],
+                       env={"EVAL_MAX_LLM_CALLS": "30"}) == 0
             state["l2_smoke"] = {"ok": ok, "out": out, "at": c.now()}
             c.save_json(STATE, state)
             if ok:
                 done.append("l2-smoke")
             else:
-                rc_all = 1
+                log("L2 冒烟失败：不阻断正式 L2（正式跑自带完整预算与错误面；次晚冒烟自愈）")
 
     approved = approved_questions()
     if a.skip_l2:
@@ -175,9 +188,30 @@ def main():
         rc_all = 1
     else:
         out = os.path.join(c.HOME, "runs", "l2-" + time.strftime("%Y%m%d-%H%M%S"))
-        # 上一轮的目录交给 l2_pilot --reuse：题目没变的 (题, 臂) 搬记录，只为改动的题和新臂花钱
+        # 上一轮的目录交给 l2_pilot --reuse：题目没变的 (题, 臂) 搬记录，只为改动的题和新臂花钱。
+        # 沿用前先比对上一轮 meta.json 的 KB 指纹 / 索引建成时间 / 模型配置——因索引或 KB 变了
+        # 触发的复跑，对没改动的题搬旧记录 = 新报告抬头印新指纹、记录却是旧上下文的回放
+        # （12-08 评审 M-15）；对不上就不带 --reuse，全部现跑。
+        reuse = None
         prev = state.get("l2", {}).get("out")
-        ok = stage(log, "l2_pilot.py", [approved, "--out", out] + (["--reuse", prev] if prev and os.path.isdir(prev) else [])) == 0
+        if prev and os.path.isdir(prev):
+            pm = c.load_json(os.path.join(prev, "meta.json"), {})
+            idx_meta = c.load_json(os.path.join(IDX, "meta.json"), {})
+            why = []
+            if pm.get("kb", {}).get("sha") != c.kb_fingerprint().get("sha"):
+                why.append("KB 指纹变了")
+            if pm.get("index_built_at") != idx_meta.get("built_at"):
+                why.append("索引重建过")
+            if (pm.get("answer_model"), pm.get("judge_model"), pm.get("thinking")) != (c.ANSWER_MODEL, c.JUDGE_MODEL, c.THINKING):
+                why.append("模型/thinking 配置变了")
+            if why:
+                log("不沿用上一轮记录（" + "；".join(why) + "）：全部 (题, 臂) 现跑")
+            else:
+                reuse = prev
+        # 墙钟截止传给 l2_pilot（12-08 评审 M-18：L2 只受调用预算约束，时间闸必须进到调用循环里）
+        ok = stage(log, "l2_pilot.py", [approved, "--out", out]
+                   + (["--reuse", reuse] if reuse else [])
+                   + ["--deadline-at", str(int(t_end))]) == 0
         state["l2"] = {"key": run_key(approved), "ok": ok, "out": out, "at": c.now(), "questions": approved}
         c.save_json(STATE, state)
         if ok:
@@ -213,6 +247,17 @@ def launch(argv):
         return 0
     if os.environ.get("EVAL_NIGHT_CHILD") == "1":
         return main()                         # 子进程：真正干活
+    # 并发锁（12-08 评审 M-13）：night.pid.json 此前只写不读，手工跑与自动化撞车时两个进程
+    # 会同时以 w+ 打开同一个 emb.npy。pid 还活着就拒绝二跑；残句（进程已退）直接覆盖。
+    info = c.load_json(PID)
+    if info and info.get("pid"):
+        try:
+            os.kill(info["pid"], 0)
+            print(f"已有后台批跑在执行（pid {info['pid']}，日志 {info.get('log', '?')}）；"
+                  "并发跑会撞 calls.json 计数与索引目录——等它结束或核对 night.pid.json 后再启。", flush=True)
+            return 2
+        except ProcessLookupError:
+            pass
     os.makedirs(LOG_DIR, exist_ok=True)
     log_path = os.path.join(LOG_DIR, "night-" + time.strftime("%Y%m%d-%H%M%S") + ".log")
     with open(log_path, "w", encoding="utf-8") as lf:
