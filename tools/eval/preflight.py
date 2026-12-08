@@ -69,7 +69,9 @@ def question_sets():
             n = sum(1 for ln in open(os.path.join(QDIR, f), encoding="utf-8") if ln.strip())
             out.append({"file": f, "items": n})
     approved = c.load_json(os.path.join(QDIR, "APPROVED"))
-    valid = bool(approved) and os.path.isfile(approved.get("file", "")) and c.sha_file(approved["file"]) == approved.get("sha")
+    # 与批准门同一套判定（12-08 复审 Info 8：这里原本自带一份不认 until 的旧判断，
+    # 标记过期后摘要仍会印「批准标记有效」）；approved_file() 返回批准版路径即有效
+    valid = approved is not None and c.approved_file() == approved.get("file")
     return {"sets": out, "approved": approved, "approved_valid": valid}
 
 

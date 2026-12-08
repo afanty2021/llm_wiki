@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """离线核对落成测试（12-08 评审 M-17）——零 LLM、零盲审材料。
 
-覆盖五块（原为「临时跑的」离线核对，评审要求成钉）：
+覆盖七块（原为「临时跑的」离线核对，评审要求成钉）：
   1. psql() 只读闸：语句黑名单拒写、PG 会话带 default_transaction_read_only 兜底、
      SELECT 正控（打真实 docker psql，只 SELECT 1）；
   2. blind_tally.norm()：带说明的中文同义说法认得出（M-14 修复面）、整串/头词两路、负控；
   3. blind_tally.agreement()：Cohen's κ 手算用例逐位吻合；
-  4. common.approved_file()：批准标记的 sha / until（过期视同未批准，M-20）语义；
+  4. common.approved_file()：批准标记的 sha / until（过期或写法不合法视同未批准，M-20 / Info 6）语义；
   5. build_raw_index.split_long_chars()：buf 重置/换装后 buf_start 跟写（12-08 复审 M-16 修复面，
-     手例 + 尾段换装例 + 首字符对齐 fuzz）。
+     手例 + 尾段换装例 + 首字符对齐 fuzz）；
+  6. common.logout()：收尾吊销语义（N-5 后半；含 /auth/logout 幂等活探针）；
+  7. run_night pid 锁身份核对（N-9：活且命令行是 run_night.py 才算批跑在执行）。
 
 跑法：python3 tools/eval/test_offline_checks.py   （退出码 0 = 全过；numpy 必需）
 """
@@ -17,6 +19,7 @@ import os
 import random
 import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import time
@@ -57,14 +60,24 @@ def psql_rejects_plain_writes():
         raise AssertionError(f"写语句被放行: {sql}")
 
 
-def psql_rejects_write_cte_and_functional():
-    # 语句黑名单能挡数据修改 CTE；函数式写入（nextval/lo_import…）黑名单挡不住，
-    # 由 PGOPTIONS 的会话级只读在 PG 侧拒（这里只验闸的语句半边，argv 半边在上面）。
+def psql_statement_gate_rejects_data_modifying_cte():
+    # 语句黑名单能挡数据修改 CTE（这条只测闸的语句半边；会话半边在下面的 DDL 例）。
     try:
         c.psql("WITH w AS (DELETE FROM embeddings RETURNING *) SELECT count(*) FROM w")
     except ValueError:
         return
     raise AssertionError("数据修改 CTE 被放行")
+
+
+def psql_readonly_session_rejects_ddl():
+    # 会话半边的活钉（12-08 复审 N-4）：绕过语句闸、直接用 PSQL argv（带 PGOPTIONS 只读）
+    # 打真 PG——CREATE TEMP TABLE 应被会话拒。注意兜底的边界按实测写——set_config /
+    # pg_read_file / txid_current 在只读会话仍放行，这道闸防手滑、不是安全边界。
+    run = subprocess.run(c.PSQL, input=b"CREATE TEMP TABLE t_offline_probe (x int);", capture_output=True)
+    assert run.returncode != 0, "只读会话放行了 CREATE TEMP TABLE"
+    combined = run.stderr + run.stdout
+    assert b"read-only" in combined or b"RO TRANSACTION" in combined.upper(), \
+        f"拒绝原因不对（应是大只读事务拒绝）: {combined[:200]!r}"
 
 
 def psql_positive_control_select_one():
@@ -138,9 +151,57 @@ def approved_file_semantics():
         assert c.approved_file() == qf, "until 未过期应有效"
         wr({"file": os.path.join(tmp, "missing.json"), "sha": sha})
         assert c.approved_file() is None, "文件缺失应视同未批准"
+        # Info 6：until 写法不合法（字典序比较认不出）视同未批准——fail-closed
+        wr({"file": qf, "sha": sha, "until": "2026/12/31"})
+        assert c.approved_file() is None, "斜杠写法的 until 应视同未批准"
+        wr({"file": qf, "sha": sha, "until": "not-a-date"})
+        assert c.approved_file() is None, "非日期 until 应视同未批准"
+        wr({"file": qf, "sha": sha})
+        assert c.approved_file() == qf, "无 until 仍应有效"
     finally:
         c.HOME = old_home
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+# ── 6. logout()：收尾吊销语义（N-5 后半）────────────────────────
+def logout_semantics():
+    old_tok, old_rt, old_env = c._token, c._refresh_token, os.environ.pop("WIKI_TOKEN", None)
+    try:
+        c._token, c._refresh_token = "tok-from-env", None
+        assert c.logout() is False, "没有 refresh_token 不应外呼"
+        c._token, c._refresh_token = "svc", "rt-x"
+        os.environ["WIKI_TOKEN"] = "svc"
+        assert c.logout() is False, "外部注入的 WIKI_TOKEN 不归本进程吊销"
+        os.environ.pop("WIKI_TOKEN")
+        # 活探针（同 psql SELECT 1 的正控位）：/auth/logout 对不存在的 refresh_token 幂等成功
+        c._token, c._refresh_token = "probe-token", "offline-probe-nonexistent-rt"
+        assert c.logout() is True, "logout 活探针失败：端点不在了或形态变了"
+        assert c._token is None and c._refresh_token is None, "logout 后应清缓存"
+    finally:
+        c._token, c._refresh_token = old_tok, old_rt
+        if old_env is not None:
+            os.environ["WIKI_TOKEN"] = old_env
+
+
+# ── 7. 夜间入口 pid 锁身份核对（N-9）───────────────────────────
+def pid_lock_identity_check():
+    import subprocess as sp
+    import run_night as N
+    # 死 pid：拉起即收走的子进程
+    p = sp.Popen([sys.executable, "-c", "pass"]); p.wait()
+    assert N._night_is_running(p.pid) is False, "已退出的 pid 不应判成批跑在执行"
+    # 活着但命令行无关
+    q = sp.Popen([sys.executable, "-c", "import time; time.sleep(20)"])
+    try:
+        assert N._night_is_running(q.pid) is False, "无关进程占着 pid 不应判成批跑在执行（PID 复用防粘性拒绝）"
+        # 活着且命令行带 run_night.py（借 -c 参数把标志串放进命令行）
+        r = sp.Popen([sys.executable, "-c", "import time; time.sleep(20)  # run_night.py"])
+        try:
+            assert N._night_is_running(r.pid) is True, "命令行是 run_night.py 的活进程应判成批跑在执行"
+        finally:
+            r.terminate(); r.wait()
+    finally:
+        q.terminate(); q.wait()
 
 
 # ── 5. split_long_chars：buf 重置/换装后 buf_start 跟写（M-16）──────────
@@ -181,7 +242,8 @@ def main():
     print("tools/eval 离线核对（零 LLM；唯一外呼 = psql SELECT 1）")
     check("psql argv 带会话级只读", psql_argv_carries_session_readonly)
     check("psql 拒明写", psql_rejects_plain_writes)
-    check("psql 拒数据修改 CTE", psql_rejects_write_cte_and_functional)
+    check("psql 拒数据修改 CTE（语句半边）", psql_statement_gate_rejects_data_modifying_cte)
+    check("psql 只读会话拒 DDL（会话半边，N-4）", psql_readonly_session_rejects_ddl)
     check("psql 正控 SELECT 1", psql_positive_control_select_one)
     check("norm 表上五说法", norm_sheet_labels_and_bare)
     check("norm 带说明的判分别名（M-14）", norm_annotated_model_aliases)
@@ -192,6 +254,8 @@ def main():
     check("split_long_chars 手例：硬拆重置后攒段起点（M-16）", split_long_hand_case)
     check("split_long_chars 尾段换装起点（M-16）", split_long_tail_swap_case)
     check("split_long_chars 首字符对齐 fuzz（M-16）", split_long_first_char_alignment_fuzz)
+    check("logout 收尾吊销语义（N-5 后半，含幂等活探针）", logout_semantics)
+    check("pid 锁身份核对（N-9）", pid_lock_identity_check)
     if FAILED:
         print(f"\n{len(FAILED)} 项失败：{'、'.join(FAILED)}")
         return 1

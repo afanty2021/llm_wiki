@@ -5,9 +5,10 @@
 - L2 只在题集批准标记有效（~/kb-eval/questions/APPROVED 与批准版文件哈希一致）时才跑。
 - LLM 调用总预算由 L2 脚本自己执行（EVAL_MAX_LLM_CALLS）；这里只管时间闸：默认 200 分钟内必须结束
   （23:53 起跑到 03:13 前，给 04:10 的 cron 留出一小时余量）。
-- 对生产只读调用：不写 PG / kb-storage / dist，不重启任何服务，不跑 cargo / npm。钥匙口径见
-  common.py 头注——wiki 令牌走专用评测账号（~/kb-eval/auth.json，登录在它名下落 refresh_tokens
-  行）；LLM 与生产共用 ZAI_API_KEY 和同一 5 小时额度窗。
+- 对生产不发写语句：不写 kb-storage / dist，不重启任何服务，不跑 cargo / npm。钥匙口径见
+  common.py 头注——wiki 令牌走专用评测账号（~/kb-eval/auth.json；本入口父进程登录一次、经
+  stage() 下发复用，批尾 logout() 把那行 refresh_tokens 吊销）；LLM 与生产共用 ZAI_API_KEY
+  和同一 5 小时额度窗。
 
 用法：python3 tools/eval/run_night.py [--dry-run] [--skip-index] [--skip-l1] [--skip-l2]
       python3 tools/eval/run_night.py --wait        # 接回最近一次后台批跑，等它结束并打印日志尾部
@@ -39,11 +40,17 @@ class Log:
 
 
 def stage(log, script, args=(), env=None):
-    """子进程跑一个阶段脚本，输出同时进日志；返回退出码。env 为追加的环境变量。"""
+    """子进程跑一个阶段脚本，输出同时进日志；返回退出码。env 为追加的环境变量。
+
+    父进程已登录时把令牌下发复用（12-08 复审 N-5 后半：此前每个阶段子进程各登录一次，
+    一晚落好几行 refresh_tokens；现在整批只落一行、批尾吊销）。外部注入的 WIKI_TOKEN 优先，不覆盖。"""
     cmd = [sys.executable, os.path.join(HERE, script), *args]
     log("$ " + " ".join(cmd[1:]))
-    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                         env={**os.environ, "EVAL_RAW_INDEX": IDX, **(env or {})})
+    e = {**os.environ, "EVAL_RAW_INDEX": IDX, **(env or {})}
+    tok = c.token_or_none()
+    if tok and "WIKI_TOKEN" not in os.environ:
+        e["WIKI_TOKEN"] = tok
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=e)
     for line in p.stdout:
         log("  " + line.rstrip())
     rc = p.wait()
@@ -77,9 +84,18 @@ def main():
     ap.add_argument("--skip-l1", action="store_true")
     ap.add_argument("--skip-l2", action="store_true")
     ap.add_argument("--deadline-minutes", type=int, default=int(os.environ.get("EVAL_DEADLINE_MINUTES", 200)))
-    ap.add_argument("--wait", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--wait", action="store_true", help=argparse.SUPPRESS)  # 兼容位：--wait 在 launch() 处理
     a = ap.parse_args()
     log = Log()
+    try:
+        c.token()          # 父进程登录一次，stage() 下发复用（12-08 复审 N-5 后半）
+        return _night(a, log)
+    finally:
+        if c.logout():
+            log("已收尾吊销本批的评测令牌（refresh_tokens 行置 revoked）")
+
+
+def _night(a, log):
     # EVAL_INDEX_DIR 指错即整删目录（重建先 rm -rf）——索引产物只允许落 ~/kb-eval/index 之下
     # （12-08 评审 M-11：L2 run 目录的 meta.json 没有 raw_fingerprint 键，指错一次全没）。
     idx_root = os.path.realpath(os.path.join(c.HOME, "index"))
@@ -230,6 +246,17 @@ def tail(path, n=45):
     return "\n".join(lines[-n:])
 
 
+def _night_is_running(pid):
+    """pid 活着**且**命令行确实是 run_night.py 才算真批跑（12-08 复审 N-9：
+    只判 pid 号会把复用该号的无关长命进程当成批跑，锁变粘性拒绝）。ps 不可用时保守地当作在跑。"""
+    try:
+        r = subprocess.run(["ps", "-p", str(pid), "-o", "command="], capture_output=True, text=True, timeout=5)
+        out = r.stdout.strip()
+    except Exception:  # noqa: BLE001 — 探测失败宁可误拒也不双跑
+        return True
+    return bool(out) and "run_night.py" in out
+
+
 def launch(argv):
     """默认脱离调用方会话：批跑要 20–60 分钟，agent 的前台命令 10 分钟就会被超时杀掉。"""
     if "--wait" in argv:
@@ -237,9 +264,14 @@ def launch(argv):
         if not info:
             print("没有后台批跑记录")
             return 1
+        t0 = time.time()
+        wait_cap = int(os.environ.get("EVAL_WAIT_MAX_MINUTES", 240)) * 60   # 无上限的等会挂死调用方（复审 N-9）
         try:
             while True:                       # 进程还在就等；每 15 秒探一次
                 os.kill(info["pid"], 0)
+                if time.time() - t0 > wait_cap:
+                    print(f"等待超过 {wait_cap // 60} 分钟上限，放弃（日志仍在 {info.get('log', '?')}，可再 --wait）")
+                    return 1
                 time.sleep(15)
         except ProcessLookupError:
             pass
@@ -248,16 +280,22 @@ def launch(argv):
     if os.environ.get("EVAL_NIGHT_CHILD") == "1":
         return main()                         # 子进程：真正干活
     # 并发锁（12-08 评审 M-13）：night.pid.json 此前只写不读，手工跑与自动化撞车时两个进程
-    # 会同时以 w+ 打开同一个 emb.npy。pid 还活着就拒绝二跑；残句（进程已退）直接覆盖。
+    # 会同时以 w+ 打开同一个 emb.npy。pid 活着且确实是本脚本才拒绝二跑（复审 N-9：核对命令行，
+    # 防 PID 复用的粘性拒绝；PermissionError 同样按「在跑」处理）；残留直接覆盖。
     info = c.load_json(PID)
     if info and info.get("pid"):
         try:
             os.kill(info["pid"], 0)
-            print(f"已有后台批跑在执行（pid {info['pid']}，日志 {info.get('log', '?')}）；"
-                  "并发跑会撞 calls.json 计数与索引目录——等它结束或核对 night.pid.json 后再启。", flush=True)
-            return 2
+            if _night_is_running(info["pid"]):
+                print(f"已有后台批跑在执行（pid {info['pid']}，日志 {info.get('log', '?')}）；"
+                      "并发跑会撞 calls.json 计数与索引目录——等它结束或核对 night.pid.json 后再启。", flush=True)
+                return 2
+            print(f"night.pid.json 里的 pid {info['pid']} 已被其他进程复用，视为残留覆盖。", flush=True)
         except ProcessLookupError:
             pass
+        except PermissionError:
+            print(f"pid {info['pid']} 属于其他用户且活着，按批跑在执行处理。", flush=True)
+            return 2
     os.makedirs(LOG_DIR, exist_ok=True)
     log_path = os.path.join(LOG_DIR, "night-" + time.strftime("%Y%m%d-%H%M%S") + ".log")
     with open(log_path, "w", encoding="utf-8") as lf:

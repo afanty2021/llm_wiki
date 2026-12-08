@@ -1,15 +1,18 @@
 """评测 harness 公共件：配置、令牌、HTTP、落盘、KB 指纹。
 
 约定：
-  - 对生产的调用面只读：只调 search / page 读 / files 读，PG 只发 SELECT（psql() 有语句闸）；
-    不写 PG、kb-storage、dist。
-  - 产物落 ~/kb-eval/（仓外，不进 PG、不进公开仓——题集含教师课例与 ECE 引文）。
+  - 对生产的调用面不发写语句：只调 search / page 读 / files 读，PG 只发 SELECT（psql() 有语句闸
+    + 会话级只读兜底）；不写 kb-storage、dist。登录会在评测账号名下落 refresh_tokens 行（7 天过期，
+    收尾 logout() 吊销，见下）——「不碰生产」的准确说法见本段，不再写「不写 PG」。
+  - 产物落 ~/kb-eval/（仓外，不进公开仓——题集含教师课例与 ECE 引文）。
   - 令牌：环境变量 WIKI_TOKEN 优先；缺省用**专用评测账号**（~/kb-eval/auth.json，0600）登录
     /auth/login——登录会在 refresh_tokens 落一行（评测账号名下的，与生产/工具账号分离）。
     2026-12-08 起不再静默回落 tools/wiki-cleanup.py 的 login_default()（svc-transcriber）：
-    那曾让共享工具账号名下积了 36 行未吊销令牌（12-07 评审 I-2 / D2，已清账）。
+    那曾让共享工具账号名下积了 36 行未吊销令牌——实为两天内交互与自动化运行合计
+    （12-07 评审 I-2 / D2，12-08 已清账）。父进程取一次令牌经 run_night 的 stage() 下发，
+    子进程复用；批尾 logout() 把这行 refresh_tokens 吊销。
   - LLM 钥与通道同 Hermes 主 profile（ZAI_API_KEY + zai-coding-cn）：**与生产共用同一把钥和
-    同一 5 小时额度窗**（独立评测钥需所有者在云端另发，然后设 EVAL_* 环境变量注入）；
+    同一 5 小时额度窗**（真要独立钥，入口是给评测进程设 ZAI_API_KEY——仓内没有 EVAL_* 钥变量）；
     预算按调用次数计（MAX_LLM_CALLS）。
   - 所有对 src-server 的请求带 X-Wiki-Client: eval——查询日志（L3）上线后据此把评测流量排除。
 """
@@ -25,13 +28,16 @@ CHUNK_SIZE, CHUNK_OVERLAP = 384, 64
 CLIENT_TAG = "eval"
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 WRITE_RE = re.compile(r"\b(insert|update|delete|drop|alter|create|truncate|grant|copy|vacuum|reindex)\b", re.I)
-# 会话级只读兜底（12-08 评审 M-12）：语句黑名单挡不住函数式写入（nextval / txid_current /
-# lo_import / set_config / lo_export / pg_read_file），PG 会话的 read_only 一律拒。
+# 会话级只读兜底（12-08 评审 M-12）：语句黑名单挡住数据修改语句与数据修改 CTE；黑名单管不住的
+# 函数式写入交给 PG 会话的 read_only——但兜底只拒 DDL / 大对象导入这一类（12-08 只读探针实测：
+# set_config、pg_read_file、txid_current 在只读会话**仍放行**，且库账号是超级用户）。这道闸防手滑，
+# 不是安全边界。
 PSQL = ["docker", "exec", "-i", "-e", "PGOPTIONS=-c default_transaction_read_only=on",
         "src-server-postgres-1", "psql", "-U", "llmwiki", "-d", "llmwiki",
         "-At", "-F", "\t", "-v", "ON_ERROR_STOP=1"]
 
 _token = None
+_refresh_token = None
 
 
 def token():
@@ -44,12 +50,39 @@ def token():
     return _token
 
 
+def token_or_none():
+    """已取到的令牌（不触发登录）；run_night 用它把令牌下发给阶段子进程复用（每晚一行 refresh_tokens）。"""
+    return _token
+
+
+def logout():
+    """收尾吊销：把本进程登录产生的 refresh_tokens 行置 revoked（12-08 复审 N-5 后半）。
+
+    只吊销**本进程登录**的那行——外部注入的 WIKI_TOKEN 没有对应 refresh_token，不动。
+    best-effort：失败返回 False，不影响跑批结果。"""
+    global _token, _refresh_token
+    rt, tok = _refresh_token, _token
+    _token = _refresh_token = None
+    if not (tok and rt) or tok == os.environ.get("WIKI_TOKEN"):
+        return False
+    try:
+        req = urllib.request.Request(API + "/api/v1/auth/logout",
+                                     data=json.dumps({"refresh_token": rt}).encode(),
+                                     headers={"Authorization": "Bearer " + tok, "Content-Type": "application/json"},
+                                     method="POST")
+        with urllib.request.urlopen(req, timeout=15) as r:
+            return r.status == 200
+    except Exception:  # noqa: BLE001 — 收尾不拦结果
+        return False
+
+
 def _login_eval_account():
     """专用评测账号登录（~/kb-eval/auth.json，0600：{"username", "password"}）。
 
     2026-12-08 起：缺凭证是**硬停**而不是回落——旧路径静默走 wiki-cleanup 的
     login_default()（共享工具账号 svc-transcriber），每进程一笔 refresh_tokens，
-    无人值守跑三晚就积了 36 行（12-07 评审 I-2）。
+    两天内交互与自动化运行合计积了 36 行（12-07 评审 I-2；夜间自动化其实只有两笔）。
+    登录响应里的 refresh_token 留给 logout() 收尾吊销。
     """
     path = os.path.expanduser("~/kb-eval/auth.json")
     if not os.path.isfile(path):
@@ -70,6 +103,8 @@ def _login_eval_account():
     tok = d.get("access_token")
     if not tok:
         raise RuntimeError("评测账号登录响应缺 access_token")
+    global _refresh_token
+    _refresh_token = d.get("refresh_token")
     return tok
 
 
@@ -148,12 +183,19 @@ def psql(sql):
 def approved_file():
     """批准标记（~/kb-eval/questions/APPROVED：{"file", "sha", "until"?}）。
     文件在、哈希对、可选的 until（ISO 日期）未过 → 返回批准版题集路径，否则 None。
-    until 过期视同未批准（12-08 评审 M-20：批准要有截止时间的语义支持）。"""
+    until 过期视同未批准（12-08 评审 M-20：批准要有截止时间的语义支持）；
+    until 写法不合法同样视同未批准（12-08 复审 Info 6：字典序比较认不出 2026/12/31 这类写法）。"""
     ap = load_json(os.path.join(HOME, "questions", "APPROVED"))
     if not ap:
         return None
-    if ap.get("until") and str(ap["until"]) < time.strftime("%Y-%m-%d"):
-        return None
+    u = str(ap.get("until") or "")
+    if u:
+        try:
+            time.strptime(u, "%Y-%m-%d")
+        except ValueError:
+            return None
+        if u < time.strftime("%Y-%m-%d"):
+            return None
     f = ap.get("file", "")
     return f if os.path.isfile(f) and sha_file(f) == ap.get("sha") else None
 

@@ -2,7 +2,7 @@
 """起草辅助（只读）：在原文层文件里按正则找命中，打印命中处上下文。
 
 用法：python3 tools/eval/show_passage.py <相对工程根的源路径> <正则> [--width 700] [--max 2] [--skip N]
-路径相对 /Users/berton/kb-storage/teams/916/projects/614。
+路径相对 ~/kb-storage/teams/916/projects/614（BASE 同款 expanduser 展开）。
 """
 import argparse, os, re, sys
 

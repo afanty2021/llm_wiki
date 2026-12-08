@@ -23,6 +23,14 @@ pub fn search_routes() -> axum::Router<AppState> {
     axum::Router::new().route("/", axum::routing::get(search_handler))
 }
 
+/// 「这次调用要不要 LLM 精排」的唯一判定：缺省=要（web UI / deep research 保精排），
+/// 只有显式 `rerank=false` 才关（教师 MCP 每回合 3-5 次的延迟敏感调用，`?rerank=false`）。
+/// provider 门与查询日志的 `rerank_requested` 字段必须同源走这里——12-07 评审 M-10：
+/// 之前两处各写一遍布尔式，拿掉查询日志整段或翻转其中一处都不会红（无任何测试触及）。
+pub fn rerank_requested(rerank: Option<bool>) -> bool {
+    rerank != Some(false)
+}
+
 /// GET /api/v1/search?project_id=&query=&limit=&rerank=  → 统一 hybrid 搜索（自动 keyword/vector/hybrid）
 pub async fn search_handler(
     State(state): State<AppState>,
@@ -39,7 +47,7 @@ pub async fn search_handler(
     // 天然跳过精排，复用既有 fallback 路径（亚秒级）。
     // 归因日志走 info 级（跟进修 I1）：live 默认 INFO（config.rs），debug 不可见。
     // 两种日志形态：显式 opt-out / provider 解析失败（未配置亦落此形态，靠错误文本区分）。
-    let provider_box = if params.rerank == Some(false) {
+    let provider_box = if !rerank_requested(params.rerank) {
         tracing::info!("search rerank skipped: explicit opt-out (rerank=false), project={}", params.project_id);
         None
     } else {
@@ -73,7 +81,7 @@ pub async fn search_handler(
             query_log::SearchLogMeta {
                 project_id: params.project_id,
                 user_id,
-                rerank_requested: params.rerank != Some(false),
+                rerank_requested: rerank_requested(params.rerank),
                 limit,
                 latency_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
             },
@@ -84,4 +92,33 @@ pub async fn search_handler(
         ),
     );
     Ok(Json(resp))
+}
+
+#[cfg(test)]
+mod tests {
+    //! 查询日志路由接线的唯一可离线钉（12-07 评审 M-10 / 12-08 复审收口批）：
+    //! `rerank_requested` 是 provider 门与日志 `rerank_requested` 字段的共同来源，
+    //! 评审变异 LW-M4（`!= Some(false)` → `== Some(true)`，把缺省「保精排」翻成
+    //! 「缺省不精排」）在这里必红。`query_log::record` 的接线本身需要真连接池，
+    //! 无 PG 单测不可达——整段删除型变异（LW-M1）记档在评审账与处置记录，
+    //! 下一次动本文件时抽 trait 收口。
+
+    use super::rerank_requested;
+
+    #[test]
+    fn default_keeps_rerank() {
+        // 缺省（不带 rerank 参数）= 保精排；LW-M4 型翻转变异的杀手用例
+        assert!(rerank_requested(None));
+    }
+
+    #[test]
+    fn explicit_true_keeps_rerank() {
+        assert!(rerank_requested(Some(true)));
+    }
+
+    #[test]
+    fn explicit_false_opts_out() {
+        // 教师 MCP 的延迟闸：只有显式 false 才关
+        assert!(!rerank_requested(Some(false)));
+    }
 }
