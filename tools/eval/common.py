@@ -1,12 +1,19 @@
-"""评测 harness 公共件（只读）：配置、令牌、HTTP、落盘、KB 指纹。
+"""评测 harness 公共件：配置、令牌、HTTP、落盘、KB 指纹。
 
 约定：
-  - 全程只读：只调 search / page 读 / files 读 与 PG 的 SELECT；不写 PG、kb-storage、dist。
+  - 对生产的调用面只读：只调 search / page 读 / files 读，PG 只发 SELECT（psql() 有语句闸）；
+    不写 PG、kb-storage、dist。
   - 产物落 ~/kb-eval/（仓外，不进 PG、不进公开仓——题集含教师课例与 ECE 引文）。
-  - 令牌：环境变量 WIKI_TOKEN，缺省时沿用 tools/ 既有惯例 wc.login_default()（svc-transcriber）。
+  - 令牌：环境变量 WIKI_TOKEN 优先；缺省用**专用评测账号**（~/kb-eval/auth.json，0600）登录
+    /auth/login——登录会在 refresh_tokens 落一行（评测账号名下的，与生产/工具账号分离）。
+    2026-12-08 起不再静默回落 tools/wiki-cleanup.py 的 login_default()（svc-transcriber）：
+    那曾让共享工具账号名下积了 36 行未吊销令牌（12-07 评审 I-2 / D2，已清账）。
+  - LLM 钥与通道同 Hermes 主 profile（ZAI_API_KEY + zai-coding-cn）：**与生产共用同一把钥和
+    同一 5 小时额度窗**（独立评测钥需所有者在云端另发，然后设 EVAL_* 环境变量注入）；
+    预算按调用次数计（MAX_LLM_CALLS）。
   - 所有对 src-server 的请求带 X-Wiki-Client: eval——查询日志（L3）上线后据此把评测流量排除。
 """
-import hashlib, importlib.util, json, os, re, subprocess, time, urllib.error, urllib.parse, urllib.request
+import hashlib, json, os, re, subprocess, time, urllib.error, urllib.parse, urllib.request
 
 HOME = os.path.expanduser("~/kb-eval")
 KB = os.path.expanduser("~/kb-storage/teams/916/projects/614")
@@ -30,11 +37,37 @@ def token():
         return _token
     _token = os.environ.get("WIKI_TOKEN")
     if not _token:
-        spec = importlib.util.spec_from_file_location("wc", os.path.join(REPO, "tools", "wiki-cleanup.py"))
-        wc = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(wc)
-        _token = wc.login_default()
+        _token = _login_eval_account()
     return _token
+
+
+def _login_eval_account():
+    """专用评测账号登录（~/kb-eval/auth.json，0600：{"username", "password"}）。
+
+    2026-12-08 起：缺凭证是**硬停**而不是回落——旧路径静默走 wiki-cleanup 的
+    login_default()（共享工具账号 svc-transcriber），每进程一笔 refresh_tokens，
+    无人值守跑三晚就积了 36 行（12-07 评审 I-2）。
+    """
+    path = os.path.expanduser("~/kb-eval/auth.json")
+    if not os.path.isfile(path):
+        raise RuntimeError(
+            "没有评测凭证：设 WIKI_TOKEN 环境变量，或在 ~/kb-eval/auth.json 放 "
+            '{"username", "password"}（专用评测账号，权限 0600）；缺省不再回落共享'
+            "工具账号的 login_default()。")
+    with open(path, encoding="utf-8") as f:
+        cred = json.load(f)
+    user, pw = cred.get("username"), cred.get("password")
+    if not (user and pw):
+        raise RuntimeError("~/kb-eval/auth.json 缺 username 或 password 字段")
+    req = urllib.request.Request(API + "/api/v1/auth/login",
+                                 data=json.dumps({"username": user, "password": pw}).encode(),
+                                 headers={"Content-Type": "application/json"}, method="POST")
+    with urllib.request.urlopen(req, timeout=15) as r:
+        d = json.loads(r.read().decode())
+    tok = d.get("access_token")
+    if not tok:
+        raise RuntimeError("评测账号登录响应缺 access_token")
+    return tok
 
 
 def http(method, url, params=None, body=None, headers=None, timeout=120):

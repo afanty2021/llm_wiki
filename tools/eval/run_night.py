@@ -5,7 +5,9 @@
 - L2 只在题集批准标记有效（~/kb-eval/questions/APPROVED 与批准版文件哈希一致）时才跑。
 - LLM 调用总预算由 L2 脚本自己执行（EVAL_MAX_LLM_CALLS）；这里只管时间闸：默认 200 分钟内必须结束
   （23:53 起跑到 03:13 前，给 04:10 的 cron 留出一小时余量）。
-- 只读生产：不写 PG / kb-storage / dist，不重启任何服务，不跑 cargo / npm。
+- 对生产只读调用：不写 PG / kb-storage / dist，不重启任何服务，不跑 cargo / npm。钥匙口径见
+  common.py 头注——wiki 令牌走专用评测账号（~/kb-eval/auth.json，登录在它名下落 refresh_tokens
+  行）；LLM 与生产共用 ZAI_API_KEY 和同一 5 小时额度窗。
 
 用法：python3 tools/eval/run_night.py [--dry-run] [--skip-index] [--skip-l1] [--skip-l2]
       python3 tools/eval/run_night.py --wait        # 接回最近一次后台批跑，等它结束并打印日志尾部
