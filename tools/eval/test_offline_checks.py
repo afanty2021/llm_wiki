@@ -1,17 +1,20 @@
 #!/usr/bin/env python3
 """离线核对落成测试（12-08 评审 M-17）——零 LLM、零盲审材料。
 
-覆盖三块（原为「临时跑的」离线核对，评审要求成钉）：
+覆盖五块（原为「临时跑的」离线核对，评审要求成钉）：
   1. psql() 只读闸：语句黑名单拒写、PG 会话带 default_transaction_read_only 兜底、
      SELECT 正控（打真实 docker psql，只 SELECT 1）；
   2. blind_tally.norm()：带说明的中文同义说法认得出（M-14 修复面）、整串/头词两路、负控；
   3. blind_tally.agreement()：Cohen's κ 手算用例逐位吻合；
-  4. common.approved_file()：批准标记的 sha / until（过期视同未批准，M-20）语义。
+  4. common.approved_file()：批准标记的 sha / until（过期视同未批准，M-20）语义；
+  5. build_raw_index.split_long_chars()：buf 重置/换装后 buf_start 跟写（12-08 复审 M-16 修复面，
+     手例 + 尾段换装例 + 首字符对齐 fuzz）。
 
 跑法：python3 tools/eval/test_offline_checks.py   （退出码 0 = 全过；numpy 必需）
 """
 import json
 import os
+import random
 import shutil
 import stat
 import sys
@@ -22,6 +25,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import common as c
 import l2_pilot as L
 import blind_tally as B
+import build_raw_index as R
 
 FAILED = []
 
@@ -139,6 +143,40 @@ def approved_file_semantics():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+# ── 5. split_long_chars：buf 重置/换装后 buf_start 跟写（M-16）──────────
+def split_long_hand_case():
+    # 首句超长触发硬拆（buf 清空、buf_start 陈旧）→ 后续短句靠 else 攒 buf →
+    # 旧实现把攒出的两段起点都记成 0；修复后各段起点落在真实句首。
+    chars = list("AAAAA。BC。DEF")
+    assert R.split_long_chars(chars, 5) == [("AAAAA", 0), ("。", 5), ("BC。", 6), ("DEF", 9)]
+
+
+def split_long_tail_swap_case():
+    # 尾段 elif 换装 buf（flush 后 buf = list(cur)）漏写 buf_start → 末段起点错记为上一段句首。
+    chars = list("aa。bb。ccc")
+    assert R.split_long_chars(chars, 3) == [("aa。", 0), ("bb。", 3), ("ccc", 6)]
+
+
+def split_long_first_char_alignment_fuzz():
+    # 不变量：每个 (片段, start) 满足 chars[start] == 片段首字符（攒段带 " " 隔符也不例外，
+    # 隔符插在句间、起点仍是首句句首）且片段不超 chunk_size。起点陈旧时随机文本几乎必违。
+    rng = random.Random(20261208)
+    pool = "一二三四五abc。！？\n"
+    joined_all, seen = [], 0
+    for _ in range(300):
+        chars = [rng.choice(pool) for _ in range(rng.randrange(1, 80))]
+        cs = rng.randrange(2, 14)
+        joined = "".join(chars)
+        starts = []
+        for piece, start in R.split_long_chars(chars, cs):
+            assert len(piece) <= cs, (joined, cs, piece, start)
+            assert joined[start] == piece[0], (joined, cs, piece, start)
+            starts.append(start)
+        assert starts == sorted(starts), (joined, cs, starts)  # 起点单调不减
+        seen += len(starts)
+    assert seen > 500, seen  # fuzz 真的在产出片段，别退化成空转
+
+
 def main():
     print("tools/eval 离线核对（零 LLM；唯一外呼 = psql SELECT 1）")
     check("psql argv 带会话级只读", psql_argv_carries_session_readonly)
@@ -151,6 +189,9 @@ def main():
     check("κ 手算：部分一致", kappa_hand_case_partial_agreement)
     check("κ 手算：全一致/空集", kappa_hand_case_perfect_and_degenerate)
     check("approved_file sha/until 语义", approved_file_semantics)
+    check("split_long_chars 手例：硬拆重置后攒段起点（M-16）", split_long_hand_case)
+    check("split_long_chars 尾段换装起点（M-16）", split_long_tail_swap_case)
+    check("split_long_chars 首字符对齐 fuzz（M-16）", split_long_first_char_alignment_fuzz)
     if FAILED:
         print(f"\n{len(FAILED)} 项失败：{'、'.join(FAILED)}")
         return 1

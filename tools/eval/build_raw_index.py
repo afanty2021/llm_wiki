@@ -50,7 +50,9 @@ def split_long_chars(chars, chunk_size):
                 out.append(("".join(buf), buf_start))
             buf, buf_start = list(cur), cur_start
         else:
-            if buf:
+            if not buf:
+                buf_start = cur_start  # buf 空转非空时必须落起点（M-16：硬拆重置 buf 后此处拿的是陈旧 buf_start）
+            else:
                 buf.append(" ")
             buf.extend(cur)
         cur_start = i + 1
@@ -67,9 +69,11 @@ def split_long_chars(chars, chunk_size):
         elif len(buf) + slen + 1 > chunk_size:
             if buf:
                 out.append(("".join(buf), buf_start))
-            buf = list(cur)
+            buf, buf_start = list(cur), cur_start  # M-16：此处原本漏写 buf_start，末尾 flush 会拿陈旧起点
         else:
-            if buf:
+            if not buf:
+                buf_start = cur_start  # 同上（尾段）
+            else:
                 buf.append(" ")
             buf.extend(cur)
     if buf:
